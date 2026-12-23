@@ -1,4 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.UnicaOTA" parent="Theme.Material3.DayNight.NoActionBar" />
+    <style name="Theme.UnicaOTA" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/oneui_accent</item>
+        <item name="colorOnPrimary">@color/oneui_on_accent</item>
+        <item name="colorSurface">@color/oneui_surface</item>
+        <item name="colorOnSurface">@color/oneui_text_primary</item>
+        <item name="colorOnSurfaceVariant">@color/oneui_text_secondary</item>
+        <item name="android:colorBackground">@color/oneui_bg</item>
+        <item name="android:windowBackground">@color/oneui_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
 </resources>

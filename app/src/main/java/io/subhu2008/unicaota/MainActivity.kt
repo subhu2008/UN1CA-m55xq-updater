@@ -1,13 +1,21 @@
 package io.subhu2008.unicaota
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Bundle
 import android.os.RecoverySystem
 import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.widget.ImageViewCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import java.io.BufferedInputStream
@@ -36,6 +44,9 @@ class MainActivity : AppCompatActivity() {
         ERROR
     }
 
+    private lateinit var statusIconBg: FrameLayout
+    private lateinit var statusIcon: ImageView
+    private lateinit var updateChip: TextView
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
     private lateinit var progressBar: LinearProgressIndicator
@@ -43,7 +54,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPrimary: MaterialButton
     private lateinit var btnCancel: MaterialButton
     private lateinit var btnLocalZip: MaterialButton
-    private lateinit var currentBuildText: TextView
 
     private lateinit var deviceInfo: DeviceInfo
     private val executor = Executors.newSingleThreadExecutor()
@@ -62,8 +72,27 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
+        val root = findViewById<View>(R.id.rootContainer)
+        val bottomBar = findViewById<View>(R.id.bottomBar)
+        val baseBottomPad = bottomBar.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, 0)
+            bottomBar.setPadding(
+                bottomBar.paddingLeft,
+                bottomBar.paddingTop,
+                bottomBar.paddingRight,
+                baseBottomPad + bars.bottom
+            )
+            insets
+        }
+
+        statusIconBg = findViewById(R.id.statusIconBg)
+        statusIcon = findViewById(R.id.statusIcon)
+        updateChip = findViewById(R.id.updateChip)
         statusTitle = findViewById(R.id.statusTitle)
         statusDetail = findViewById(R.id.statusDetail)
         progressBar = findViewById(R.id.progressBar)
@@ -71,21 +100,17 @@ class MainActivity : AppCompatActivity() {
         btnPrimary = findViewById(R.id.btnPrimary)
         btnCancel = findViewById(R.id.btnCancel)
         btnLocalZip = findViewById(R.id.btnLocalZip)
-        currentBuildText = findViewById(R.id.currentBuildText)
 
         deviceInfo = DeviceInfo.read()
-        currentBuildText.text = buildString {
-            appendLine("Device:   ${deviceInfo.device} (${deviceInfo.variant})")
-            appendLine("Model:    ${deviceInfo.model}")
-            appendLine("Version:  ${deviceInfo.version}")
-            appendLine("SPL:      ${deviceInfo.securityPatch}")
-            if (deviceInfo.timestamp > 0L) {
-                val date = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
-                    .format(Date(deviceInfo.timestamp * 1000L))
-                append("Built:    $date")
-            } else {
-                append("Built:    unknown")
-            }
+        findViewById<TextView>(R.id.infoDevice).text = "${deviceInfo.device} • ${deviceInfo.model}"
+        findViewById<TextView>(R.id.infoVariant).text = deviceInfo.variant.uppercase(Locale.US)
+        findViewById<TextView>(R.id.infoVersion).text = deviceInfo.version
+        findViewById<TextView>(R.id.infoSpl).text = deviceInfo.securityPatch
+        findViewById<TextView>(R.id.infoBuilt).text = if (deviceInfo.timestamp > 0L) {
+            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                .format(Date(deviceInfo.timestamp * 1000L))
+        } else {
+            "Unknown"
         }
 
         btnPrimary.setOnClickListener { onPrimaryClick() }
@@ -94,7 +119,7 @@ class MainActivity : AppCompatActivity() {
             pickLocalZip.launch(arrayOf("application/zip", "application/octet-stream"))
         }
 
-        renderState(UiState.IDLE, getString(R.string.status_idle), null)
+        renderState(UiState.IDLE, getString(R.string.status_idle), getString(R.string.status_idle_sub))
     }
 
     override fun onDestroy() {
@@ -130,16 +155,12 @@ class MainActivity : AppCompatActivity() {
                         renderState(
                             UiState.UP_TO_DATE,
                             getString(R.string.status_up_to_date),
-                            "No newer ${deviceInfo.variant.uppercase(Locale.US)} build found."
+                            "No newer ${deviceInfo.variant.uppercase(Locale.US)} build available."
                         )
                     } else {
                         availableUpdate = best
-                        val kind = getString(
-                            if (best.incremental) R.string.update_type_incremental
-                            else R.string.update_type_full
-                        )
                         val detail = buildString {
-                            appendLine("$kind • ${best.version}")
+                            appendLine(best.version)
                             if (best.patch.isNotBlank()) appendLine("Security patch: ${best.patch}")
                             if (best.size > 0L) appendLine("Size: ${formatBytes(best.size)}")
                             if (best.changelog.isNotBlank()) {
@@ -147,7 +168,15 @@ class MainActivity : AppCompatActivity() {
                                 append(best.changelog)
                             }
                         }.trim()
-                        renderState(UiState.AVAILABLE, getString(R.string.status_available), detail)
+                        renderState(
+                            UiState.AVAILABLE,
+                            getString(R.string.status_available),
+                            detail,
+                            chipText = getString(
+                                if (best.incremental) R.string.update_type_incremental
+                                else R.string.update_type_full
+                            )
+                        )
                     }
                 }
             } catch (t: Throwable) {
@@ -167,7 +196,11 @@ class MainActivity : AppCompatActivity() {
         verifiedPackage = null
         val target = resolveDownloadFile(entry.filename, entry.size)
         val partFile = File(target.parentFile, "${target.name}.part")
-        renderState(UiState.DOWNLOADING, getString(R.string.status_downloading), entry.filename)
+        val chip = getString(
+            if (entry.incremental) R.string.update_type_incremental
+            else R.string.update_type_full
+        )
+        renderState(UiState.DOWNLOADING, getString(R.string.status_downloading), entry.filename, chip)
 
         executor.execute {
             try {
@@ -175,7 +208,7 @@ class MainActivity : AppCompatActivity() {
                 if (cancelFlag.get()) {
                     partFile.delete()
                     runOnUiThread {
-                        renderState(UiState.AVAILABLE, getString(R.string.status_cancelled), entry.filename)
+                        renderState(UiState.AVAILABLE, getString(R.string.status_cancelled), entry.filename, chip)
                     }
                     return@execute
                 }
@@ -186,14 +219,14 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 runOnUiThread {
-                    renderState(UiState.VERIFYING, getString(R.string.status_verifying), target.absolutePath)
+                    renderState(UiState.VERIFYING, getString(R.string.status_verifying), target.name, chip)
                 }
 
                 if (entry.sha256.isNotBlank()) {
                     val actual = sha256(target)
                     if (!actual.equals(entry.sha256, ignoreCase = true)) {
                         target.delete()
-                        throw SecurityException("SHA-256 mismatch (got $actual)")
+                        throw SecurityException("SHA-256 mismatch")
                     }
                 }
 
@@ -203,7 +236,8 @@ class MainActivity : AppCompatActivity() {
                     renderState(
                         UiState.READY,
                         getString(R.string.status_ready),
-                        "${target.name}\nSaved at ${target.absolutePath}"
+                        "${target.name}\nVerified with otacerts.zip",
+                        chip
                     )
                 }
             } catch (t: Throwable) {
@@ -222,7 +256,7 @@ class MainActivity : AppCompatActivity() {
     private fun verifyLocalZip(uri: Uri) {
         cancelFlag.set(false)
         verifiedPackage = null
-        renderState(UiState.VERIFYING, getString(R.string.status_verifying), uri.toString())
+        renderState(UiState.VERIFYING, getString(R.string.status_verifying), uri.lastPathSegment ?: "local_update.zip")
 
         executor.execute {
             val target = resolveDownloadFile("local_update.zip", 0L)
@@ -281,7 +315,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun installPackage(file: File) {
-        renderState(UiState.INSTALLING, getString(R.string.status_installing), file.absolutePath)
+        renderState(UiState.INSTALLING, getString(R.string.status_installing), file.name)
         executor.execute {
             try {
                 val method = RecoverySystem::class.java.getMethod(
@@ -368,7 +402,7 @@ class MainActivity : AppCompatActivity() {
                                     val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
                                     progressBar.isIndeterminate = false
                                     progressBar.progress = pct
-                                    progressText.text = "$pct% (${formatBytes(downloaded)} / ${formatBytes(total)})"
+                                    progressText.text = "$pct%  •  ${formatBytes(downloaded)} / ${formatBytes(total)}"
                                 } else {
                                     progressBar.isIndeterminate = true
                                     progressText.text = formatBytes(downloaded)
@@ -404,7 +438,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderState(newState: UiState, title: String, detail: String?) {
+    private fun setBadge(iconRes: Int, fgColorRes: Int, bgColorRes: Int) {
+        statusIcon.setImageResource(iconRes)
+        ImageViewCompat.setImageTintList(
+            statusIcon,
+            ColorStateList.valueOf(ContextCompat.getColor(this, fgColorRes))
+        )
+        ViewCompat.setBackgroundTintList(
+            statusIconBg,
+            ColorStateList.valueOf(ContextCompat.getColor(this, bgColorRes))
+        )
+    }
+
+    private fun renderState(
+        newState: UiState,
+        title: String,
+        detail: String?,
+        chipText: String? = null
+    ) {
         state = newState
         statusTitle.text = title
         if (detail.isNullOrBlank()) {
@@ -412,6 +463,22 @@ class MainActivity : AppCompatActivity() {
         } else {
             statusDetail.text = detail
             statusDetail.visibility = View.VISIBLE
+        }
+
+        if (chipText.isNullOrBlank()) {
+            updateChip.visibility = View.GONE
+        } else {
+            updateChip.text = chipText
+            updateChip.visibility = View.VISIBLE
+        }
+
+        when (newState) {
+            UiState.UP_TO_DATE, UiState.READY ->
+                setBadge(R.drawable.ic_status_ok, R.color.oneui_green, R.color.oneui_badge_bg_green)
+            UiState.ERROR ->
+                setBadge(R.drawable.ic_status_error, R.color.oneui_red, R.color.oneui_badge_bg_red)
+            else ->
+                setBadge(R.drawable.ic_status_update, R.color.oneui_accent, R.color.oneui_badge_bg_blue)
         }
 
         val busy = newState == UiState.CHECKING ||
