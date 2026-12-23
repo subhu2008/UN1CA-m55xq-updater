@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">UN1CA Updates</string>
+    <string name="subtitle">OTA Updater for Galaxy M55 / F55</string>
+    <string name="current_build">Current build</string>
+    <string name="status_idle">Tap Check for updates to look for a new build.</string>
+    <string name="status_checking">Checking for updates…</string>
+    <string name="status_up_to_date">Your phone is up to date.</string>
+    <string name="status_available">Update available</string>
+    <string name="status_downloading">Downloading update…</string>
+    <string name="status_verifying">Verifying signature…</string>
+    <string name="status_ready">Verified and ready to install.</string>
+    <string name="status_installing">Rebooting to recovery to install…</string>
+    <string name="status_cancelled">Cancelled.</string>
+    <string name="btn_check">Check for updates</string>
+    <string name="btn_download">Download</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="btn_install">Install &amp; reboot</string>
+    <string name="btn_local_zip">Verify local ZIP</string>
+    <string name="update_type_incremental">Incremental OTA</string>
+    <string name="update_type_full">Full ROM</string>
+</resources>
