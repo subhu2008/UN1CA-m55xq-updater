@@ -1,7 +1,9 @@
 # UN1CA-m55xq OTA Updater
 
 Lightweight OTA updater for Galaxy M55 5G / F55 5G / M55s 5G (`m55xq`) running UN1CA.
-Works while keeping APKs signed with **`aosp_platform`** (zero wipe) and verifying OTA zips against **`/system/etc/security/otacerts.zip`** (`unica_ota.x509.pem`).
+Works while keeping APKs signed with **`aosp_platform`** (zero wipe) and verifying OTA zips against **`/system/etc/security/otacerts.zip`** (`unica_ota.x509.pem`). 
+
+# MIGHT CHANGE IF I ROTATE THE OTA KEYS, SO DON'T EXPECT THIS METHOD TO LAST FOREVER
 
 ## Features
 - Separate variant tracking via `ro.unica.variant` (`m55`, `f55`, or `m55s`, with fallback to `ro.boot.em.model` / `ro.product.vendor.model`).
