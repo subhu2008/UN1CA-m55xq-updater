@@ -29,6 +29,7 @@ data class DeviceInfo(
             val variant = getProp("ro.unica.variant").ifBlank {
                 when {
                     model.startsWith("SM-E556", ignoreCase = true) -> "f55"
+                    model.startsWith("SM-M558", ignoreCase = true) -> "m55s"
                     model.startsWith("SM-M556", ignoreCase = true) -> "m55"
                     else -> "m55"
                 }

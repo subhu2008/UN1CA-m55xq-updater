@@ -10,7 +10,7 @@
     <string name="label_spl">Security patch level</string>
     <string name="label_built">Build date</string>
     <string name="status_idle">Check for updates</string>
-    <string name="status_idle_sub">Keep your Galaxy M55 / F55 up to date with signed UN1CA builds.</string>
+    <string name="status_idle_sub">Keep your Galaxy M55 / F55 / M55s up to date with signed UN1CA builds.</string>
     <string name="status_checking">Checking for updates…</string>
     <string name="status_up_to_date">Your software is up to date</string>
     <string name="status_available">Update available</string>

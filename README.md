@@ -1,10 +1,10 @@
 # UN1CA-m55xq OTA Updater
 
-Lightweight OTA updater for Galaxy M55 5G / F55 5G (`m55xq`) running UN1CA.
+Lightweight OTA updater for Galaxy M55 5G / F55 5G / M55s 5G (`m55xq`) running UN1CA.
 Works while keeping APKs signed with **`aosp_platform`** (zero wipe) and verifying OTA zips against **`/system/etc/security/otacerts.zip`** (`unica_ota.x509.pem`).
 
 ## Features
-- Separate variant tracking via `ro.unica.variant` (`m55` or `f55`, with fallback to `ro.boot.em.model` / `ro.product.vendor.model`).
+- Separate variant tracking via `ro.unica.variant` (`m55`, `f55`, or `m55s`, with fallback to `ro.boot.em.model` / `ro.product.vendor.model`).
 - Prefers matching incremental OTAs (`source_timestamp == ro.unica.timestamp`), otherwise falls back to the newest full zip.
 - Saves small zips (`<= 650 MiB`) to `/cache/unica_ota/` when space allows (so TWRP can flash incrementals without decrypting `/data`); falls back to app storage otherwise.
 - Verifies **SHA-256** (if present) and **`RecoverySystem.verifyPackage()`** before enabling **Install & reboot**.
@@ -15,9 +15,9 @@ CI outputs `UnicaOTA-unsigned.apk` and `UnicaOTA-debug.apk` — no private keys 
 When bundling into `UN1CA-m55xq`:
 1. Sign `UnicaOTA-unsigned.apk` with `signapk` using `aosp_platform.{x509.pem,pk8}` (or `unica_platform` if ever switched) and install to `/system/priv-app/UnicaOTA/UnicaOTA.apk`.
 2. Install `module/privapp-permissions-io.subhu2008.unicaota.xml` to `/system/etc/permissions/`.
-3. Emit `ro.unica.variant=m55|f55` in the ROM build and publish `{variant}.json` to `https://raw.githubusercontent.com/subhu2008/UN1CA-m55xq/ota/{variant}.json`.
+3. Emit `ro.unica.variant=m55|f55|m55s` in the ROM build and publish `{variant}.json` to `https://raw.githubusercontent.com/subhu2008/UN1CA-m55xq/ota/{variant}.json`.
 
-## Manifest format (`m55.json` / `f55.json`)
+## Manifest format (`m55.json` / `f55.json` / `m55s.json`)
 Compatible with UN1CA's `generate_ota_manifest.sh`, plus optional `variant`, `source_timestamp`, `sha256`, and `changelog`:
 ```json
 {
