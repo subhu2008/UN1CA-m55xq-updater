@@ -1,11 +1,11 @@
 package io.subhu2008.unicaota
 
-import android.content.Context
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Bundle
-import android.os.PowerManager
-import android.os.RecoverySystem
 import android.provider.OpenableColumns
 import android.view.View
 import android.widget.FrameLayout
@@ -20,19 +20,15 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.ImageViewCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.progressindicator.LinearProgressIndicator
-import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.security.MessageDigest
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
     private enum class UiState {
@@ -57,24 +53,41 @@ class MainActivity : AppCompatActivity() {
     private lateinit var typeToggleGroup: MaterialButtonToggleGroup
     private lateinit var btnPrimary: MaterialButton
     private lateinit var btnCancel: MaterialButton
+    private lateinit var btnRemove: MaterialButton
     private lateinit var btnLocalZip: MaterialButton
 
     private lateinit var deviceInfo: DeviceInfo
-    private val executor = Executors.newSingleThreadExecutor()
-    private val cancelFlag = AtomicBoolean(false)
+    private val checkExecutor = Executors.newSingleThreadExecutor()
 
     private var state = UiState.IDLE
     private var availableCandidates: UpdateCandidates? = null
     private var availableUpdate: UpdateEntry? = null
+    private var existingUnverifiedFile: File? = null
     private var verifiedPackage: File? = null
     private var updatingToggle = false
+    private var pendingConfirmInstall = false
+    private var pendingAfterNotifPerm: (() -> Unit)? = null
 
     private val pickLocalZip =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
-                verifyLocalZip(uri)
+                ensureNotificationPermission {
+                    val (displayName, size) = queryUriMetadata(uri)
+                    OtaDownloadService.startVerifyLocal(this, uri, displayName, size)
+                }
             }
         }
+
+    private val requestNotifPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            val next = pendingAfterNotifPerm
+            pendingAfterNotifPerm = null
+            next?.invoke()
+        }
+
+    private val otaListener: (OtaSnapshot) -> Unit = { snap ->
+        applySnapshot(snap)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -106,6 +119,7 @@ class MainActivity : AppCompatActivity() {
         typeToggleGroup = findViewById(R.id.typeToggleGroup)
         btnPrimary = findViewById(R.id.btnPrimary)
         btnCancel = findViewById(R.id.btnCancel)
+        btnRemove = findViewById(R.id.btnRemove)
         btnLocalZip = findViewById(R.id.btnLocalZip)
 
         typeToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
@@ -132,39 +146,218 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPrimary.setOnClickListener { onPrimaryClick() }
-        btnCancel.setOnClickListener { cancelFlag.set(true) }
+        btnCancel.setOnClickListener { OtaDownloadService.cancelActive(this) }
+        btnRemove.setOnClickListener { confirmRemove() }
         btnLocalZip.setOnClickListener {
             pickLocalZip.launch(arrayOf("application/zip", "application/octet-stream"))
+        }
+
+        if (intent?.getBooleanExtra(OtaDownloadService.EXTRA_CONFIRM_INSTALL, false) == true) {
+            pendingConfirmInstall = true
+            intent.removeExtra(OtaDownloadService.EXTRA_CONFIRM_INSTALL)
         }
 
         renderState(UiState.IDLE, getString(R.string.status_idle), getString(R.string.status_idle_sub))
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(OtaDownloadService.EXTRA_CONFIRM_INSTALL, false)) {
+            pendingConfirmInstall = true
+            intent.removeExtra(OtaDownloadService.EXTRA_CONFIRM_INSTALL)
+            maybeShowInstallConfirmation()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        OtaController.addListener(otaListener)
+    }
+
+    override fun onStop() {
+        OtaController.removeListener(otaListener)
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        cancelFlag.set(true)
-        executor.shutdownNow()
+        // Do NOT cancel OtaDownloadService here; downloads continue in the background.
+        checkExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun ensureNotificationPermission(onReady: () -> Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            onReady()
+        } else {
+            pendingAfterNotifPerm = onReady
+            requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     private fun onPrimaryClick() {
         when (state) {
             UiState.IDLE, UiState.UP_TO_DATE, UiState.ERROR -> checkForUpdates()
-            UiState.AVAILABLE -> availableUpdate?.let { downloadAndVerify(it) }
-            UiState.READY -> verifiedPackage?.let { installPackage(it) }
+            UiState.AVAILABLE -> availableUpdate?.let { entry ->
+                ensureNotificationPermission {
+                    OtaDownloadService.startDownloadOrVerify(this, entry)
+                }
+            }
+            UiState.READY -> verifiedPackage?.let { showInstallConfirmDialog(it) }
             else -> Unit
         }
     }
 
+    private fun applySnapshot(snap: OtaSnapshot) {
+        when (snap.phase) {
+            OtaPhase.DOWNLOADING -> {
+                renderState(
+                    UiState.DOWNLOADING,
+                    snap.title ?: getString(R.string.status_downloading),
+                    snap.detail,
+                    snap.chipText,
+                    progress = snap.progress,
+                    progressLabel = snap.progressText
+                )
+            }
+
+            OtaPhase.VERIFYING -> {
+                renderState(
+                    UiState.VERIFYING,
+                    snap.title ?: getString(R.string.status_verifying),
+                    snap.detail,
+                    snap.chipText,
+                    progress = snap.progress,
+                    progressLabel = snap.progressText
+                )
+            }
+
+            OtaPhase.READY -> {
+                verifiedPackage = snap.packageFile?.takeIf { it.isFile && it.length() > 0L }
+                existingUnverifiedFile = null
+                if (verifiedPackage != null) {
+                    renderState(
+                        UiState.READY,
+                        snap.title ?: getString(R.string.status_ready),
+                        snap.detail,
+                        snap.chipText
+                    )
+                    maybeShowInstallConfirmation()
+                } else {
+                    renderState(
+                        UiState.IDLE,
+                        getString(R.string.status_idle),
+                        getString(R.string.status_idle_sub)
+                    )
+                }
+            }
+
+            OtaPhase.INSTALLING -> {
+                renderState(
+                    UiState.INSTALLING,
+                    snap.title ?: getString(R.string.status_installing),
+                    snap.detail,
+                    snap.chipText,
+                    progress = -1
+                )
+            }
+
+            OtaPhase.ERROR -> {
+                verifiedPackage = null
+                existingUnverifiedFile = null
+                renderState(
+                    UiState.ERROR,
+                    snap.title ?: getString(R.string.notif_error_title),
+                    snap.detail,
+                    snap.chipText
+                )
+            }
+
+            OtaPhase.CANCELLED -> {
+                verifiedPackage = null
+                val entry = snap.entry ?: availableUpdate
+                if (entry != null) {
+                    availableUpdate = entry
+                    renderAvailable(entry, getString(R.string.status_cancelled))
+                } else {
+                    renderState(UiState.IDLE, getString(R.string.status_cancelled), null)
+                }
+            }
+
+            OtaPhase.IDLE -> {
+                // Only override local check states when the service explicitly cleared/removed a package.
+                if (state == UiState.CHECKING || state == UiState.UP_TO_DATE || state == UiState.AVAILABLE) {
+                    if (snap.title != null) {
+                        verifiedPackage = null
+                        existingUnverifiedFile = null
+                        val entry = availableUpdate
+                        if (entry != null && availableCandidates?.hasAny == true) {
+                            renderAvailable(entry, snap.title)
+                        } else {
+                            renderState(UiState.IDLE, snap.title, snap.detail)
+                        }
+                    }
+                    return
+                }
+                verifiedPackage = null
+                existingUnverifiedFile = null
+                renderState(
+                    UiState.IDLE,
+                    snap.title ?: getString(R.string.status_idle),
+                    snap.detail ?: getString(R.string.status_idle_sub)
+                )
+            }
+        }
+    }
+
+    private fun maybeShowInstallConfirmation() {
+        if (!pendingConfirmInstall) return
+        val file = verifiedPackage ?: OtaController.snapshot.packageFile
+            ?.takeIf { it.isFile && it.length() > 0L }
+            ?: return
+        pendingConfirmInstall = false
+        showInstallConfirmDialog(file)
+    }
+
+    private fun showInstallConfirmDialog(file: File) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.confirm_install_title)
+            .setMessage("Your device will restart into recovery (TWRP) to install:\n\n${file.name}\n\nMake sure your battery is charged.")
+            .setNegativeButton(R.string.btn_cancel, null)
+            .setPositiveButton(R.string.confirm_install_positive) { _, _ ->
+                OtaDownloadService.installPackage(this, file)
+            }
+            .show()
+    }
+
+    private fun confirmRemove() {
+        val file = verifiedPackage ?: existingUnverifiedFile ?: OtaController.snapshot.packageFile
+        val label = file?.name ?: "downloaded update"
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.confirm_remove_title)
+            .setMessage("Delete $label from storage?")
+            .setNegativeButton(R.string.btn_cancel, null)
+            .setPositiveButton(R.string.confirm_remove_positive) { _, _ ->
+                OtaDownloadService.removePackage(this, file)
+            }
+            .show()
+    }
+
     private fun checkForUpdates() {
-        cancelFlag.set(false)
+        if (OtaController.snapshot.isBusy) return
         availableCandidates = null
         availableUpdate = null
+        existingUnverifiedFile = null
         verifiedPackage = null
         val baseUrl = getString(R.string.manifest_base_url).trimEnd('/')
         val url = "$baseUrl/${deviceInfo.variant}.json"
-        renderState(UiState.CHECKING, getString(R.string.status_checking), url)
+        renderState(UiState.CHECKING, getString(R.string.status_checking), url, progress = -1)
 
-        executor.execute {
+        checkExecutor.execute {
             try {
                 val body = httpGetString(url)
                 val entries = UpdateManifest.parse(body)
@@ -201,221 +394,37 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderAvailable(entry: UpdateEntry, title: String = getString(R.string.status_available)) {
         availableUpdate = entry
+        val chip = getString(
+            if (entry.incremental) R.string.update_type_incremental
+            else R.string.update_type_full
+        )
+        val snap = OtaController.snapshot
+        val existing = OtaPaths.findExistingZip(this, entry)
+
+        if (snap.phase == OtaPhase.READY && snap.packageFile != null &&
+            existing != null && snap.packageFile.absolutePath == existing.absolutePath
+        ) {
+            verifiedPackage = existing
+            existingUnverifiedFile = null
+            renderState(UiState.READY, snap.title ?: getString(R.string.status_ready), snap.detail, chip)
+            return
+        }
+
+        verifiedPackage = null
+        existingUnverifiedFile = existing
         val detail = buildString {
             appendLine(entry.version)
             if (entry.patch.isNotBlank()) appendLine("Security patch: ${entry.patch}")
-            if (entry.size > 0L) appendLine("Size: ${formatBytes(entry.size)}")
+            if (entry.size > 0L) appendLine("Size: ${OtaPaths.formatBytes(entry.size)}")
+            if (existing != null) {
+                appendLine("Already downloaded in ${existing.parentFile?.path}")
+            }
             if (entry.changelog.isNotBlank()) {
                 appendLine()
                 append(entry.changelog)
             }
         }.trim()
-        renderState(
-            UiState.AVAILABLE,
-            title,
-            detail,
-            chipText = getString(
-                if (entry.incremental) R.string.update_type_incremental
-                else R.string.update_type_full
-            )
-        )
-    }
-
-    private fun downloadAndVerify(entry: UpdateEntry) {
-        cancelFlag.set(false)
-        verifiedPackage = null
-        val chip = getString(
-            if (entry.incremental) R.string.update_type_incremental
-            else R.string.update_type_full
-        )
-        renderState(UiState.DOWNLOADING, getString(R.string.status_downloading), entry.filename, chip)
-
-        executor.execute {
-            clearStagingDirs()
-            val target = resolveDownloadFile(entry.filename)
-            val partFile = File(target.parentFile, "${target.name}.part")
-            try {
-                val parent = target.parentFile
-                if (entry.size > 0L && parent != null &&
-                    parent.usableSpace < entry.size + (64L * 1024L * 1024L)
-                ) {
-                    throw IllegalStateException(
-                        "Not enough free space (${formatBytes(parent.usableSpace)} free, need ${formatBytes(entry.size)})"
-                    )
-                }
-                downloadFile(entry.urls.first(), partFile, entry.size)
-                if (cancelFlag.get()) {
-                    partFile.delete()
-                    runOnUiThread {
-                        renderAvailable(entry, getString(R.string.status_cancelled))
-                    }
-                    return@execute
-                }
-                if (target.exists()) target.delete()
-                if (!partFile.renameTo(target)) {
-                    FileInputStream(partFile).use { input ->
-                        FileOutputStream(target).use { output ->
-                            input.copyTo(output)
-                            output.flush()
-                            output.fd.sync()
-                        }
-                    }
-                    partFile.delete()
-                }
-                target.setReadable(true, false)
-
-                runOnUiThread {
-                    renderState(UiState.VERIFYING, getString(R.string.status_verifying), target.name, chip)
-                }
-
-                if (entry.sha256.isNotBlank()) {
-                    val actual = sha256(target)
-                    if (!actual.equals(entry.sha256, ignoreCase = true)) {
-                        target.delete()
-                        throw SecurityException("SHA-256 mismatch")
-                    }
-                }
-
-                verifyOtaPackage(target)
-                verifiedPackage = target
-                runOnUiThread {
-                    renderState(
-                        UiState.READY,
-                        getString(R.string.status_ready),
-                        "${target.name}\nVerified with otacerts.zip",
-                        chip
-                    )
-                }
-            } catch (t: Throwable) {
-                partFile.delete()
-                runOnUiThread {
-                    renderState(
-                        UiState.ERROR,
-                        "Download / verification failed",
-                        t.message ?: t.javaClass.simpleName
-                    )
-                }
-            }
-        }
-    }
-
-    private fun verifyLocalZip(uri: Uri) {
-        cancelFlag.set(false)
-        verifiedPackage = null
-        val (displayName, uriSize) = queryUriMetadata(uri)
-        renderState(UiState.VERIFYING, getString(R.string.status_verifying), displayName)
-
-        executor.execute {
-            clearStagingDirs()
-            val target = resolveDownloadFile(displayName)
-            try {
-                val parent = target.parentFile
-                if (uriSize > 0L && parent != null &&
-                    parent.usableSpace < uriSize + (64L * 1024L * 1024L)
-                ) {
-                    throw IllegalStateException(
-                        "Not enough free space (${formatBytes(parent.usableSpace)} free, need ${formatBytes(uriSize)})"
-                    )
-                }
-                contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(target).use { output ->
-                        val buf = ByteArray(64 * 1024)
-                        var n: Int
-                        while (input.read(buf).also { n = it } != -1) {
-                            if (cancelFlag.get()) {
-                                target.delete()
-                                runOnUiThread {
-                                    renderState(UiState.IDLE, getString(R.string.status_cancelled), null)
-                                }
-                                return@execute
-                            }
-                            output.write(buf, 0, n)
-                        }
-                        output.flush()
-                        output.fd.sync()
-                    }
-                } ?: throw IllegalStateException("Unable to open selected file")
-                target.setReadable(true, false)
-
-                verifyOtaPackage(target)
-                verifiedPackage = target
-                runOnUiThread {
-                    renderState(
-                        UiState.READY,
-                        getString(R.string.status_ready),
-                        "Verified against /system/etc/security/otacerts.zip\n${target.absolutePath}"
-                    )
-                }
-            } catch (t: Throwable) {
-                target.delete()
-                runOnUiThread {
-                    renderState(
-                        UiState.ERROR,
-                        "Verification failed",
-                        t.message ?: t.javaClass.simpleName
-                    )
-                }
-            }
-        }
-    }
-
-    private fun verifyOtaPackage(file: File) {
-        RecoverySystem.verifyPackage(
-            file,
-            { progress ->
-                runOnUiThread {
-                    progressBar.isIndeterminate = false
-                    progressBar.progress = progress
-                    progressText.text = "$progress%"
-                }
-            },
-            null
-        )
-    }
-
-    private fun installPackage(file: File) {
-        renderState(UiState.INSTALLING, getString(R.string.status_installing), file.name)
-        executor.execute {
-            var wroteScript = false
-            val orsFile = File("/cache/recovery/openrecoveryscript")
-            try {
-                if (!file.exists() || file.length() <= 0L) {
-                    throw IllegalStateException("Update package missing: ${file.absolutePath}")
-                }
-                val recoveryDir = orsFile.parentFile
-                    ?: throw IllegalStateException("Invalid OpenRecoveryScript path")
-                if (!recoveryDir.exists() && !recoveryDir.mkdirs()) {
-                    throw IllegalStateException("Unable to access ${recoveryDir.absolutePath}")
-                }
-
-                // TWRP skips misc/uncrypt BCB args from Android, so hand off via OpenRecoveryScript.
-                // Trailing newline is required because TWRP's parser truncates the final char otherwise.
-                val script = "install ${file.absolutePath}\n"
-                FileOutputStream(orsFile, false).use { output ->
-                    output.write(script.toByteArray(Charsets.UTF_8))
-                    output.flush()
-                    output.fd.sync()
-                }
-                wroteScript = true
-                orsFile.setReadable(true, false)
-
-                val pm = getSystemService(PowerManager::class.java)
-                    ?: throw IllegalStateException("PowerManager unavailable")
-                pm.reboot("recovery")
-            } catch (t: Throwable) {
-                if (wroteScript) {
-                    orsFile.delete()
-                }
-                runOnUiThread {
-                    val cause = t.cause ?: t
-                    renderState(
-                        UiState.ERROR,
-                        "Install failed",
-                        cause.message ?: cause.javaClass.simpleName
-                    )
-                }
-            }
-        }
+        renderState(UiState.AVAILABLE, title, detail, chipText = chip)
     }
 
     private fun queryUriMetadata(uri: Uri): Pair<String, Long> {
@@ -437,35 +446,6 @@ class MainActivity : AppCompatActivity() {
         return name to size
     }
 
-    private fun clearStagingDirs() {
-        listOf(File("/data/cache/unica_ota"), File("/cache/unica_ota"), File(filesDir, "ota")).forEach { dir ->
-            if (dir.isDirectory) {
-                dir.listFiles()?.forEach { child ->
-                    if (child.isFile) {
-                        child.delete()
-                    }
-                }
-            }
-        }
-    }
-
-    private fun resolveDownloadFile(filename: String): File {
-        val safeName = filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val otaDir = File("/data/cache/unica_ota")
-        if (otaDir.exists() || otaDir.mkdirs()) {
-            otaDir.setReadable(true, false)
-            otaDir.setExecutable(true, false)
-            if (otaDir.canWrite()) {
-                return File(otaDir, safeName)
-            }
-        }
-        val fallbackDir = File(filesDir, "ota")
-        fallbackDir.mkdirs()
-        fallbackDir.setReadable(true, false)
-        fallbackDir.setExecutable(true, false)
-        return File(fallbackDir, safeName)
-    }
-
     private fun httpGetString(url: String): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
@@ -481,75 +461,6 @@ class MainActivity : AppCompatActivity() {
             return conn.inputStream.bufferedReader().use { it.readText() }
         } finally {
             conn.disconnect()
-        }
-    }
-
-    private fun downloadFile(url: String, dest: File, expectedSize: Long) {
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-            instanceFollowRedirects = true
-        }
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code downloading package")
-            }
-            val total = conn.contentLengthLong.takeIf { it > 0L } ?: expectedSize
-            var downloaded = 0L
-            var lastUiMs = 0L
-
-            BufferedInputStream(conn.inputStream).use { input ->
-                FileOutputStream(dest).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    var read: Int
-                    while (input.read(buf).also { read = it } != -1) {
-                        if (cancelFlag.get()) return
-                        output.write(buf, 0, read)
-                        downloaded += read
-                        val now = System.currentTimeMillis()
-                        if (now - lastUiMs > 120L) {
-                            lastUiMs = now
-                            runOnUiThread {
-                                if (total > 0L) {
-                                    val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                                    progressBar.isIndeterminate = false
-                                    progressBar.progress = pct
-                                    progressText.text = "$pct%  •  ${formatBytes(downloaded)} / ${formatBytes(total)}"
-                                } else {
-                                    progressBar.isIndeterminate = true
-                                    progressText.text = formatBytes(downloaded)
-                                }
-                            }
-                        }
-                    }
-                    output.flush()
-                    output.fd.sync()
-                }
-            }
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun sha256(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        FileInputStream(file).use { input ->
-            val buf = ByteArray(64 * 1024)
-            var n: Int
-            while (input.read(buf).also { n = it } != -1) {
-                digest.update(buf, 0, n)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    private fun formatBytes(bytes: Long): String {
-        val mb = bytes / (1024.0 * 1024.0)
-        return if (mb >= 1024.0) {
-            String.format(Locale.US, "%.2f GiB", mb / 1024.0)
-        } else {
-            String.format(Locale.US, "%.1f MiB", mb)
         }
     }
 
@@ -569,7 +480,9 @@ class MainActivity : AppCompatActivity() {
         newState: UiState,
         title: String,
         detail: String?,
-        chipText: String? = null
+        chipText: String? = null,
+        progress: Int = -1,
+        progressLabel: String? = null
     ) {
         state = newState
         statusTitle.text = title
@@ -602,13 +515,20 @@ class MainActivity : AppCompatActivity() {
             newState == UiState.INSTALLING
 
         progressBar.visibility = if (busy) View.VISIBLE else View.GONE
-        progressText.visibility = if (newState == UiState.DOWNLOADING || newState == UiState.VERIFYING) {
-            View.VISIBLE
-        } else {
-            View.GONE
+        if (busy) {
+            if (progress in 0..100) {
+                progressBar.isIndeterminate = false
+                progressBar.progress = progress
+            } else {
+                progressBar.isIndeterminate = true
+            }
         }
-        if (newState == UiState.CHECKING || newState == UiState.INSTALLING) {
-            progressBar.isIndeterminate = true
+
+        val showProgressText = (newState == UiState.DOWNLOADING || newState == UiState.VERIFYING) &&
+            !progressLabel.isNullOrBlank()
+        progressText.visibility = if (showProgressText) View.VISIBLE else View.GONE
+        if (showProgressText) {
+            progressText.text = progressLabel
         }
 
         typeToggleGroup.visibility = if (newState == UiState.AVAILABLE && availableCandidates?.hasBoth == true) {
@@ -622,10 +542,18 @@ class MainActivity : AppCompatActivity() {
         } else {
             View.GONE
         }
+
+        val canRemove = newState == UiState.READY ||
+            (newState == UiState.AVAILABLE && existingUnverifiedFile != null)
+        btnRemove.visibility = if (canRemove) View.VISIBLE else View.GONE
+
         btnLocalZip.isEnabled = !busy
         btnPrimary.isEnabled = !busy
         btnPrimary.text = when (newState) {
-            UiState.AVAILABLE -> getString(R.string.btn_download)
+            UiState.AVAILABLE -> getString(
+                if (existingUnverifiedFile != null) R.string.btn_verify_existing
+                else R.string.btn_download
+            )
             UiState.READY -> getString(R.string.btn_install)
             else -> getString(R.string.btn_check)
         }
