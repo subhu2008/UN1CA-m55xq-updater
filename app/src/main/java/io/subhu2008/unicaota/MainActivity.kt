@@ -19,6 +19,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.ImageViewCompat
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.progressindicator.LinearProgressIndicator
 import java.io.BufferedInputStream
 import java.io.File
@@ -53,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusDetail: TextView
     private lateinit var progressBar: LinearProgressIndicator
     private lateinit var progressText: TextView
+    private lateinit var typeToggleGroup: MaterialButtonToggleGroup
     private lateinit var btnPrimary: MaterialButton
     private lateinit var btnCancel: MaterialButton
     private lateinit var btnLocalZip: MaterialButton
@@ -62,8 +64,10 @@ class MainActivity : AppCompatActivity() {
     private val cancelFlag = AtomicBoolean(false)
 
     private var state = UiState.IDLE
+    private var availableCandidates: UpdateCandidates? = null
     private var availableUpdate: UpdateEntry? = null
     private var verifiedPackage: File? = null
+    private var updatingToggle = false
 
     private val pickLocalZip =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -99,9 +103,21 @@ class MainActivity : AppCompatActivity() {
         statusDetail = findViewById(R.id.statusDetail)
         progressBar = findViewById(R.id.progressBar)
         progressText = findViewById(R.id.progressText)
+        typeToggleGroup = findViewById(R.id.typeToggleGroup)
         btnPrimary = findViewById(R.id.btnPrimary)
         btnCancel = findViewById(R.id.btnCancel)
         btnLocalZip = findViewById(R.id.btnLocalZip)
+
+        typeToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || updatingToggle || state != UiState.AVAILABLE) return@addOnButtonCheckedListener
+            val candidates = availableCandidates ?: return@addOnButtonCheckedListener
+            val chosen = when (checkedId) {
+                R.id.btnTypeIncremental -> candidates.incremental
+                R.id.btnTypeFull -> candidates.full
+                else -> null
+            } ?: return@addOnButtonCheckedListener
+            renderAvailable(chosen)
+        }
 
         deviceInfo = DeviceInfo.read()
         findViewById<TextView>(R.id.infoDevice).text = "${deviceInfo.device} • ${deviceInfo.model}"
@@ -141,6 +157,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun checkForUpdates() {
         cancelFlag.set(false)
+        availableCandidates = null
         availableUpdate = null
         verifiedPackage = null
         val baseUrl = getString(R.string.manifest_base_url).trimEnd('/')
@@ -151,34 +168,23 @@ class MainActivity : AppCompatActivity() {
             try {
                 val body = httpGetString(url)
                 val entries = UpdateManifest.parse(body)
-                val best = UpdateManifest.selectBest(entries, deviceInfo)
+                val candidates = UpdateManifest.findCandidates(entries, deviceInfo)
                 runOnUiThread {
-                    if (best == null) {
+                    if (!candidates.hasAny) {
                         renderState(
                             UiState.UP_TO_DATE,
                             getString(R.string.status_up_to_date),
                             "No newer ${deviceInfo.variant.uppercase(Locale.US)} build available."
                         )
                     } else {
-                        availableUpdate = best
-                        val detail = buildString {
-                            appendLine(best.version)
-                            if (best.patch.isNotBlank()) appendLine("Security patch: ${best.patch}")
-                            if (best.size > 0L) appendLine("Size: ${formatBytes(best.size)}")
-                            if (best.changelog.isNotBlank()) {
-                                appendLine()
-                                append(best.changelog)
-                            }
-                        }.trim()
-                        renderState(
-                            UiState.AVAILABLE,
-                            getString(R.string.status_available),
-                            detail,
-                            chipText = getString(
-                                if (best.incremental) R.string.update_type_incremental
-                                else R.string.update_type_full
-                            )
+                        availableCandidates = candidates
+                        val initial = candidates.incremental ?: candidates.full!!
+                        updatingToggle = true
+                        typeToggleGroup.check(
+                            if (initial.incremental) R.id.btnTypeIncremental else R.id.btnTypeFull
                         )
+                        updatingToggle = false
+                        renderAvailable(initial)
                     }
                 }
             } catch (t: Throwable) {
@@ -191,6 +197,28 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun renderAvailable(entry: UpdateEntry, title: String = getString(R.string.status_available)) {
+        availableUpdate = entry
+        val detail = buildString {
+            appendLine(entry.version)
+            if (entry.patch.isNotBlank()) appendLine("Security patch: ${entry.patch}")
+            if (entry.size > 0L) appendLine("Size: ${formatBytes(entry.size)}")
+            if (entry.changelog.isNotBlank()) {
+                appendLine()
+                append(entry.changelog)
+            }
+        }.trim()
+        renderState(
+            UiState.AVAILABLE,
+            title,
+            detail,
+            chipText = getString(
+                if (entry.incremental) R.string.update_type_incremental
+                else R.string.update_type_full
+            )
+        )
     }
 
     private fun downloadAndVerify(entry: UpdateEntry) {
@@ -207,11 +235,19 @@ class MainActivity : AppCompatActivity() {
             val target = resolveDownloadFile(entry.filename, entry.size)
             val partFile = File(target.parentFile, "${target.name}.part")
             try {
+                val parent = target.parentFile
+                if (entry.size > 0L && parent != null &&
+                    parent.usableSpace < entry.size + (64L * 1024L * 1024L)
+                ) {
+                    throw IllegalStateException(
+                        "Not enough free space (${formatBytes(parent.usableSpace)} free, need ${formatBytes(entry.size)})"
+                    )
+                }
                 downloadFile(entry.urls.first(), partFile, entry.size)
                 if (cancelFlag.get()) {
                     partFile.delete()
                     runOnUiThread {
-                        renderState(UiState.AVAILABLE, getString(R.string.status_cancelled), entry.filename, chip)
+                        renderAvailable(entry, getString(R.string.status_cancelled))
                     }
                     return@execute
                 }
@@ -568,6 +604,12 @@ class MainActivity : AppCompatActivity() {
         }
         if (newState == UiState.CHECKING || newState == UiState.INSTALLING) {
             progressBar.isIndeterminate = true
+        }
+
+        typeToggleGroup.visibility = if (newState == UiState.AVAILABLE && availableCandidates?.hasBoth == true) {
+            View.VISIBLE
+        } else {
+            View.GONE
         }
 
         btnCancel.visibility = if (newState == UiState.DOWNLOADING || newState == UiState.VERIFYING) {

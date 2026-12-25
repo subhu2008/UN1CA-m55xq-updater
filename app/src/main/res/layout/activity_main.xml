@@ -119,6 +119,49 @@
                         android:textColor="@color/oneui_text_secondary"
                         android:textSize="14sp" />
 
+                    <com.google.android.material.button.MaterialButtonToggleGroup
+                        android:id="@+id/typeToggleGroup"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="16dp"
+                        android:visibility="gone"
+                        app:checkedButton="@id/btnTypeIncremental"
+                        app:selectionRequired="true"
+                        app:singleSelection="true">
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnTypeIncremental"
+                            style="?attr/materialButtonOutlinedStyle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="40dp"
+                            android:fontFamily="sans-serif-medium"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:minWidth="124dp"
+                            android:text="@string/choice_incremental"
+                            android:textAllCaps="false"
+                            android:textColor="@color/toggle_fg"
+                            android:textSize="13sp"
+                            app:backgroundTint="@color/toggle_bg"
+                            app:strokeColor="@color/oneui_divider" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnTypeFull"
+                            style="?attr/materialButtonOutlinedStyle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="40dp"
+                            android:fontFamily="sans-serif-medium"
+                            android:insetTop="0dp"
+                            android:insetBottom="0dp"
+                            android:minWidth="124dp"
+                            android:text="@string/choice_full"
+                            android:textAllCaps="false"
+                            android:textColor="@color/toggle_fg"
+                            android:textSize="13sp"
+                            app:backgroundTint="@color/toggle_bg"
+                            app:strokeColor="@color/oneui_divider" />
+                    </com.google.android.material.button.MaterialButtonToggleGroup>
+
                     <com.google.android.material.progressindicator.LinearProgressIndicator
                         android:id="@+id/progressBar"
                         android:layout_width="match_parent"

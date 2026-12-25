@@ -18,6 +18,14 @@ data class UpdateEntry(
     val changelog: String
 )
 
+data class UpdateCandidates(
+    val incremental: UpdateEntry?,
+    val full: UpdateEntry?
+) {
+    val hasBoth: Boolean get() = incremental != null && full != null
+    val hasAny: Boolean get() = incremental != null || full != null
+}
+
 object UpdateManifest {
     fun parse(json: String): List<UpdateEntry> {
         val root = JSONObject(json)
@@ -56,11 +64,10 @@ object UpdateManifest {
     }
 
     /**
-     * Picks the best update for the current device/variant:
-     * 1. Prefer an incremental whose source_timestamp matches the installed build.
-     * 2. Otherwise fall back to the newest full ROM zip.
+     * Finds the newest matching incremental OTA (whose source_timestamp matches the installed build)
+     * and the newest full ROM zip so the UI can let the user choose when both are available.
      */
-    fun selectBest(entries: List<UpdateEntry>, info: DeviceInfo): UpdateEntry? {
+    fun findCandidates(entries: List<UpdateEntry>, info: DeviceInfo): UpdateCandidates {
         val compatible = entries.filter { entry ->
             (entry.device.isBlank() || entry.device == info.device) &&
                 (entry.variant.isBlank() || entry.variant.equals(info.variant, ignoreCase = true)) &&
@@ -69,10 +76,19 @@ object UpdateManifest {
         val incremental = compatible
             .filter { it.incremental && it.sourceTimestamp > 0L && it.sourceTimestamp == info.timestamp }
             .maxByOrNull { it.datetime }
-        if (incremental != null) return incremental
-
-        return compatible
+        val full = compatible
             .filter { !it.incremental }
             .maxByOrNull { it.datetime }
+        return UpdateCandidates(incremental = incremental, full = full)
+    }
+
+    /**
+     * Picks the best update for the current device/variant:
+     * 1. Prefer an incremental whose source_timestamp matches the installed build.
+     * 2. Otherwise fall back to the newest full ROM zip.
+     */
+    fun selectBest(entries: List<UpdateEntry>, info: DeviceInfo): UpdateEntry? {
+        val candidates = findCandidates(entries, info)
+        return candidates.incremental ?: candidates.full
     }
 }

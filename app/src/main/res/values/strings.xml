@@ -26,4 +26,6 @@
     <string name="btn_local_zip">Verify local ZIP</string>
     <string name="update_type_incremental">INCREMENTAL OTA</string>
     <string name="update_type_full">FULL ROM</string>
+    <string name="choice_incremental">Incremental</string>
+    <string name="choice_full">Full ROM</string>
 </resources>
