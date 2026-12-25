@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.RecoverySystem
+import android.provider.OpenableColumns
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -194,8 +196,6 @@ class MainActivity : AppCompatActivity() {
     private fun downloadAndVerify(entry: UpdateEntry) {
         cancelFlag.set(false)
         verifiedPackage = null
-        val target = resolveDownloadFile(entry.filename, entry.size)
-        val partFile = File(target.parentFile, "${target.name}.part")
         val chip = getString(
             if (entry.incremental) R.string.update_type_incremental
             else R.string.update_type_full
@@ -203,6 +203,9 @@ class MainActivity : AppCompatActivity() {
         renderState(UiState.DOWNLOADING, getString(R.string.status_downloading), entry.filename, chip)
 
         executor.execute {
+            clearStagingDirs()
+            val target = resolveDownloadFile(entry.filename, entry.size)
+            val partFile = File(target.parentFile, "${target.name}.part")
             try {
                 downloadFile(entry.urls.first(), partFile, entry.size)
                 if (cancelFlag.get()) {
@@ -214,9 +217,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (target.exists()) target.delete()
                 if (!partFile.renameTo(target)) {
-                    partFile.copyTo(target, overwrite = true)
+                    FileInputStream(partFile).use { input ->
+                        FileOutputStream(target).use { output ->
+                            input.copyTo(output)
+                            output.flush()
+                            output.fd.sync()
+                        }
+                    }
                     partFile.delete()
                 }
+                target.setReadable(true, false)
 
                 runOnUiThread {
                     renderState(UiState.VERIFYING, getString(R.string.status_verifying), target.name, chip)
@@ -256,10 +266,12 @@ class MainActivity : AppCompatActivity() {
     private fun verifyLocalZip(uri: Uri) {
         cancelFlag.set(false)
         verifiedPackage = null
-        renderState(UiState.VERIFYING, getString(R.string.status_verifying), uri.lastPathSegment ?: "local_update.zip")
+        val (displayName, uriSize) = queryUriMetadata(uri)
+        renderState(UiState.VERIFYING, getString(R.string.status_verifying), displayName)
 
         executor.execute {
-            val target = resolveDownloadFile("local_update.zip", 0L)
+            clearStagingDirs()
+            val target = resolveDownloadFile(displayName, uriSize)
             try {
                 contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(target).use { output ->
@@ -275,8 +287,11 @@ class MainActivity : AppCompatActivity() {
                             }
                             output.write(buf, 0, n)
                         }
+                        output.flush()
+                        output.fd.sync()
                     }
                 } ?: throw IllegalStateException("Unable to open selected file")
+                target.setReadable(true, false)
 
                 verifyOtaPackage(target)
                 verifiedPackage = target
@@ -317,14 +332,36 @@ class MainActivity : AppCompatActivity() {
     private fun installPackage(file: File) {
         renderState(UiState.INSTALLING, getString(R.string.status_installing), file.name)
         executor.execute {
+            var wroteScript = false
+            val orsFile = File("/cache/recovery/openrecoveryscript")
             try {
-                val method = RecoverySystem::class.java.getMethod(
-                    "installPackage",
-                    Context::class.java,
-                    File::class.java
-                )
-                method.invoke(null, this@MainActivity, file)
+                if (!file.exists() || file.length() <= 0L) {
+                    throw IllegalStateException("Update package missing: ${file.absolutePath}")
+                }
+                val recoveryDir = orsFile.parentFile
+                    ?: throw IllegalStateException("Invalid OpenRecoveryScript path")
+                if (!recoveryDir.exists() && !recoveryDir.mkdirs()) {
+                    throw IllegalStateException("Unable to access ${recoveryDir.absolutePath}")
+                }
+
+                // TWRP skips misc/uncrypt BCB args from Android, so hand off via OpenRecoveryScript.
+                // Trailing newline is required because TWRP's parser truncates the final char otherwise.
+                val script = "install ${file.absolutePath}\n"
+                FileOutputStream(orsFile, false).use { output ->
+                    output.write(script.toByteArray(Charsets.UTF_8))
+                    output.flush()
+                    output.fd.sync()
+                }
+                wroteScript = true
+                orsFile.setReadable(true, false)
+
+                val pm = getSystemService(PowerManager::class.java)
+                    ?: throw IllegalStateException("PowerManager unavailable")
+                pm.reboot("recovery")
             } catch (t: Throwable) {
+                if (wroteScript) {
+                    orsFile.delete()
+                }
                 runOnUiThread {
                     val cause = t.cause ?: t
                     renderState(
@@ -337,19 +374,54 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun queryUriMetadata(uri: Uri): Pair<String, Long> {
+        var name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "local_update.zip"
+        var size = 0L
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        cursor.getString(nameIdx).takeIf { it.isNotBlank() }?.let { name = it }
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        size = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                    }
+                }
+            }
+        return name to size
+    }
+
+    private fun clearStagingDirs() {
+        listOf(File("/cache/unica_ota"), File(filesDir, "ota")).forEach { dir ->
+            if (dir.isDirectory) {
+                dir.listFiles()?.forEach { child ->
+                    if (child.isFile) {
+                        child.delete()
+                    }
+                }
+            }
+        }
+    }
+
     private fun resolveDownloadFile(filename: String, expectedSize: Long): File {
         val safeName = filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val cacheMax = getString(R.string.cache_max_bytes).toLongOrNull() ?: (650L * 1024L * 1024L)
         if (expectedSize in 1L..cacheMax) {
             val cacheDir = File("/cache/unica_ota")
-            if ((cacheDir.exists() || cacheDir.mkdirs()) && cacheDir.canWrite() &&
-                cacheDir.usableSpace > expectedSize + (32L * 1024L * 1024L)
-            ) {
-                return File(cacheDir, safeName)
+            if (cacheDir.exists() || cacheDir.mkdirs()) {
+                cacheDir.setReadable(true, false)
+                cacheDir.setExecutable(true, false)
+                if (cacheDir.canWrite() && cacheDir.usableSpace > expectedSize + (32L * 1024L * 1024L)) {
+                    return File(cacheDir, safeName)
+                }
             }
         }
         val fallbackDir = File(filesDir, "ota")
         fallbackDir.mkdirs()
+        fallbackDir.setReadable(true, false)
+        fallbackDir.setExecutable(true, false)
         return File(fallbackDir, safeName)
     }
 
@@ -410,6 +482,8 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
+                    output.flush()
+                    output.fd.sync()
                 }
             }
         } finally {
