@@ -8,8 +8,8 @@ Works while keeping APKs signed with **`aosp_platform`** (zero wipe) and verifyi
 ## Features
 - Separate variant tracking via `ro.unica.variant` (`m55`, `f55`, or `m55s`, with fallback to `ro.boot.em.model` / `ro.product.vendor.model`).
 - Prefers matching incremental OTAs (`source_timestamp == ro.unica.timestamp`), otherwise falls back to the newest full zip.
-- Saves small zips (`<= 650 MiB`) to `/cache/unica_ota/` when space allows (so TWRP can flash incrementals without decrypting `/data`); falls back to app storage otherwise.
-- Verifies **SHA-256** (if present) and **`RecoverySystem.verifyPackage()`** before enabling **Install & reboot**.
+- Stages downloaded and local update zips in `/data/cache/unica_ota/` (accessible to `platform_app` via `cache` group + `cache_file` label, with full `/data` free space instead of the small `/cache` partition); falls back to app storage if unavailable.
+- Verifies **SHA-256** (if present) and **`RecoverySystem.verifyPackage()`** before enabling **Install now** (hands off to TWRP via `/cache/recovery/openrecoveryscript`).
 - Includes **Verify local ZIP** for manual testing of signed zips.
 
 ## Signing & ROM Integration

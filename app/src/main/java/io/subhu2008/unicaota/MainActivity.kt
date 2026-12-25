@@ -232,7 +232,7 @@ class MainActivity : AppCompatActivity() {
 
         executor.execute {
             clearStagingDirs()
-            val target = resolveDownloadFile(entry.filename, entry.size)
+            val target = resolveDownloadFile(entry.filename)
             val partFile = File(target.parentFile, "${target.name}.part")
             try {
                 val parent = target.parentFile
@@ -307,8 +307,16 @@ class MainActivity : AppCompatActivity() {
 
         executor.execute {
             clearStagingDirs()
-            val target = resolveDownloadFile(displayName, uriSize)
+            val target = resolveDownloadFile(displayName)
             try {
+                val parent = target.parentFile
+                if (uriSize > 0L && parent != null &&
+                    parent.usableSpace < uriSize + (64L * 1024L * 1024L)
+                ) {
+                    throw IllegalStateException(
+                        "Not enough free space (${formatBytes(parent.usableSpace)} free, need ${formatBytes(uriSize)})"
+                    )
+                }
                 contentResolver.openInputStream(uri)?.use { input ->
                     FileOutputStream(target).use { output ->
                         val buf = ByteArray(64 * 1024)
@@ -430,7 +438,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearStagingDirs() {
-        listOf(File("/cache/unica_ota"), File(filesDir, "ota")).forEach { dir ->
+        listOf(File("/data/cache/unica_ota"), File("/cache/unica_ota"), File(filesDir, "ota")).forEach { dir ->
             if (dir.isDirectory) {
                 dir.listFiles()?.forEach { child ->
                     if (child.isFile) {
@@ -441,17 +449,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun resolveDownloadFile(filename: String, expectedSize: Long): File {
+    private fun resolveDownloadFile(filename: String): File {
         val safeName = filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val cacheMax = getString(R.string.cache_max_bytes).toLongOrNull() ?: (650L * 1024L * 1024L)
-        if (expectedSize in 1L..cacheMax) {
-            val cacheDir = File("/cache/unica_ota")
-            if (cacheDir.exists() || cacheDir.mkdirs()) {
-                cacheDir.setReadable(true, false)
-                cacheDir.setExecutable(true, false)
-                if (cacheDir.canWrite() && cacheDir.usableSpace > expectedSize + (32L * 1024L * 1024L)) {
-                    return File(cacheDir, safeName)
-                }
+        val otaDir = File("/data/cache/unica_ota")
+        if (otaDir.exists() || otaDir.mkdirs()) {
+            otaDir.setReadable(true, false)
+            otaDir.setExecutable(true, false)
+            if (otaDir.canWrite()) {
+                return File(otaDir, safeName)
             }
         }
         val fallbackDir = File(filesDir, "ota")

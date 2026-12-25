@@ -2,6 +2,4 @@
 <resources>
     <!-- Base URL where {variant}.json manifests live (m55.json / f55.json / m55s.json). -->
     <string name="manifest_base_url" translatable="false">https://raw.githubusercontent.com/subhu2008/UN1CA-m55xq/ota</string>
-    <!-- Max zip size (bytes) saved to /cache/unica_ota/ so TWRP can flash without decrypting /data. -->
-    <string name="cache_max_bytes" translatable="false">681574400</string>
 </resources>
