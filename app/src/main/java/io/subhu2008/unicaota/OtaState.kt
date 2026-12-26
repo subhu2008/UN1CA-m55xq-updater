@@ -41,6 +41,7 @@ object OtaPaths {
     val PRIMARY_DIR = File("/data/cache/unica_ota")
     val LEGACY_CACHE_DIR = File("/cache/unica_ota")
     val ORS_FILE = File("/cache/recovery/openrecoveryscript")
+    val LAST_FLASH_LOG = File(PRIMARY_DIR, "last_flash.log")
 
     fun safeName(filename: String): String =
         filename.replace(Regex("[^A-Za-z0-9._-]"), "_")
@@ -79,12 +80,31 @@ object OtaPaths {
         return null
     }
 
-    fun clearOtherFiles(context: Context, keep: File?) {
+    fun findExistingPart(context: Context, entry: UpdateEntry): File? {
+        val name = "${safeName(entry.filename)}.part"
+        for (dir in listOf(PRIMARY_DIR, File(context.filesDir, "ota"))) {
+            val candidate = File(dir, name)
+            if (candidate.isFile && candidate.length() > 0L) {
+                if (entry.size <= 0L || candidate.length() < entry.size) {
+                    return candidate
+                }
+            }
+        }
+        return null
+    }
+
+    fun clearOtherFiles(context: Context, keep: File?, keepPart: File? = null) {
         val keepPath = keep?.absolutePath
+        val keepPartPath = keepPart?.absolutePath
+        val logPath = LAST_FLASH_LOG.absolutePath
         stagingDirs(context).forEach { dir ->
             if (dir.isDirectory) {
                 dir.listFiles()?.forEach { child ->
-                    if (child.isFile && child.absolutePath != keepPath) {
+                    if (child.isFile &&
+                        child.absolutePath != keepPath &&
+                        child.absolutePath != keepPartPath &&
+                        child.absolutePath != logPath
+                    ) {
                         child.delete()
                     }
                 }
@@ -99,8 +119,15 @@ object OtaPaths {
         if (part.exists()) part.delete()
     }
 
-    fun sha256(file: File, cancelFlag: AtomicBoolean? = null): String {
+    fun sha256(
+        file: File,
+        cancelFlag: AtomicBoolean? = null,
+        onProgress: ((Int) -> Unit)? = null
+    ): String {
         val digest = MessageDigest.getInstance("SHA-256")
+        val total = file.length()
+        var processed = 0L
+        var lastPct = -1
         FileInputStream(file).use { input ->
             val buf = ByteArray(64 * 1024)
             var n: Int
@@ -109,9 +136,26 @@ object OtaPaths {
                     throw InterruptedException("Cancelled")
                 }
                 digest.update(buf, 0, n)
+                processed += n
+                if (onProgress != null && total > 0L) {
+                    val pct = ((processed * 100L) / total).toInt().coerceIn(0, 100)
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        onProgress(pct)
+                    }
+                }
             }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun formatSpeed(bytesPerSec: Double): String {
+        val mb = bytesPerSec / (1024.0 * 1024.0)
+        return if (mb >= 1.0) {
+            String.format(Locale.US, "%.1f MB/s", mb)
+        } else {
+            String.format(Locale.US, "%.0f KB/s", (bytesPerSec / 1024.0).coerceAtLeast(1.0))
+        }
     }
 
     fun formatBytes(bytes: Long): String {

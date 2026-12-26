@@ -6,9 +6,11 @@ Works while keeping APKs signed with **`aosp_platform`** (zero wipe) and verifyi
 # MIGHT CHANGE IF I ROTATE THE OTA KEYS, SO DON'T EXPECT THIS METHOD TO LAST FOREVER
 
 ## Features
+- Refined One UI 8.0 interface with collapsing header, dedicated **What's new** changelog card, **Last installed** / **Last checked** update history, compact horizontal device info rows, and smooth state transitions.
 - Separate variant tracking via `ro.unica.variant` (`m55`, `f55`, or `m55s`, with fallback to `ro.boot.em.model` / `ro.product.vendor.model`).
 - Manual update checks (never downloads or installs automatically) with Incremental / Full ROM toggle when both exist.
-- Downloads and verifies updates in a background foreground service (`OtaDownloadService`) with live notification progress, **Cancel**, **Install now** (opens a confirmation dialog before rebooting), and **Remove** actions.
+- Downloads and verifies updates in a background foreground service (`OtaDownloadService`) with live progress bar + speed notifications, **HTTP Range resume**, **Cancel/Pause**, **Install now** (with confirmation dialog), and **Remove** actions.
+- Automatically removes the staged OTA zip in OpenRecoveryScript (`cmd rm -f ...`) after a successful flash (and cleans up any leftover file on next boot).
 - Stages downloaded and local update zips in `/data/cache/unica_ota/` (accessible to `platform_app` via `cache` group + `cache_file` label, with full `/data` free space instead of the small `/cache` partition); falls back to app storage if unavailable.
 - Reuses an existing matching zip in `/data/cache/unica_ota/` without re-downloading it (re-verifying SHA-256 + signature), and lets users delete the downloaded package at any time.
 - Verifies **SHA-256** (if present) and **`RecoverySystem.verifyPackage()`** before enabling **Install now** (hands off to TWRP via `/cache/recovery/openrecoveryscript`).

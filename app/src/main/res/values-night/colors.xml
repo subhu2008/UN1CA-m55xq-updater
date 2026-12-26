@@ -13,4 +13,7 @@
     <color name="oneui_green">#49C97B</color>
     <color name="oneui_red">#FF6961</color>
     <color name="oneui_progress_track">#223556</color>
+    <color name="oneui_toggle_track">#26262C</color>
+    <color name="oneui_toggle_selected">#383842</color>
+    <color name="oneui_surface_ripple">#22FFFFFF</color>
 </resources>

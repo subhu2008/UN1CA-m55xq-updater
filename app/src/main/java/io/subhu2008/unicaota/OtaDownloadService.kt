@@ -187,6 +187,7 @@ class OtaDownloadService : Service() {
                 val target = explicitPath?.let { File(it) } ?: OtaController.snapshot.packageFile
                 notifManager.cancel(NOTIF_STATUS_ID)
                 executor.execute {
+                    OtaPrefs.clearPartMeta(this)
                     if (target != null) {
                         OtaPaths.deletePackageAndPart(target)
                     } else {
@@ -261,39 +262,64 @@ class OtaDownloadService : Service() {
         val existing = OtaPaths.findExistingZip(this, entry)
         var target = existing ?: OtaPaths.resolveTargetFile(this, entry.filename)
         val partFile = File(target.parentFile, "${target.name}.part")
+        val url = entry.urls.first()
+        var downloadComplete = false
         try {
             if (existing != null) {
+                OtaPrefs.clearPartMeta(this)
                 OtaPaths.clearOtherFiles(this, existing)
                 target = existing
                 publishVerifying(target.name, chip, entry, isLocal = false, reusing = true)
             } else {
-                OtaPaths.clearOtherFiles(this, null)
+                val canResume = partFile.isFile &&
+                    partFile.length() > 0L &&
+                    (entry.size <= 0L || partFile.length() < entry.size) &&
+                    OtaPrefs.matchesPartMeta(this, partFile, url, entry.size)
+                val resumeFrom = if (canResume) partFile.length() else 0L
+                if (!canResume && partFile.exists()) {
+                    partFile.delete()
+                }
+                OtaPaths.clearOtherFiles(this, null, if (canResume) partFile else null)
                 val parent = target.parentFile
-                if (entry.size > 0L && parent != null &&
-                    parent.usableSpace < entry.size + (64L * 1024L * 1024L)
+                val remainingBytes = if (entry.size > 0L) (entry.size - resumeFrom).coerceAtLeast(0L) else 0L
+                if (remainingBytes > 0L && parent != null &&
+                    parent.usableSpace < remainingBytes + (64L * 1024L * 1024L)
                 ) {
                     throw IllegalStateException(
-                        "Not enough free space (${OtaPaths.formatBytes(parent.usableSpace)} free, need ${OtaPaths.formatBytes(entry.size)})"
+                        "Not enough free space (${OtaPaths.formatBytes(parent.usableSpace)} free, need ${OtaPaths.formatBytes(remainingBytes)})"
                     )
                 }
 
+                val initialPct = if (entry.size > 0L) ((resumeFrom * 100L) / entry.size).toInt().coerceIn(0, 100) else 0
+                val initialText = if (entry.size > 0L) {
+                    "$initialPct%  •  ${OtaPaths.formatBytes(resumeFrom)} / ${OtaPaths.formatBytes(entry.size)}"
+                } else {
+                    null
+                }
                 OtaController.update(
                     OtaSnapshot(
                         phase = OtaPhase.DOWNLOADING,
                         title = getString(R.string.status_downloading),
                         detail = entry.filename,
                         chipText = chip,
-                        progress = if (entry.size > 0L) 0 else -1,
-                        progressText = if (entry.size > 0L) "0%  •  0.0 MiB / ${OtaPaths.formatBytes(entry.size)}" else null,
+                        progress = if (entry.size > 0L) initialPct else -1,
+                        progressText = initialText,
                         entry = entry,
-                        packageFile = target
+                        packageFile = partFile
                     )
                 )
+                updateProgressNotification(
+                    title = getString(R.string.status_downloading),
+                    detail = initialText ?: entry.filename,
+                    progress = initialPct,
+                    indeterminate = entry.size <= 0L,
+                    cancellable = true
+                )
 
-                downloadFile(entry.urls.first(), partFile, entry.size, entry.filename, chip, entry)
+                OtaPrefs.recordPartMeta(this, partFile, url, entry.size)
+                downloadFile(url, partFile, resumeFrom, entry.size, entry.filename, chip, entry, retried = false)
                 if (OtaController.cancelFlag.get()) {
-                    partFile.delete()
-                    finishCancelled(entry, chip)
+                    finishCancelled(entry, chip, partFile)
                     return
                 }
                 if (target.exists()) target.delete()
@@ -307,12 +333,36 @@ class OtaDownloadService : Service() {
                     }
                     partFile.delete()
                 }
+                downloadComplete = true
+                OtaPrefs.clearPartMeta(this)
                 target.setReadable(true, false)
                 publishVerifying(target.name, chip, entry, isLocal = false, reusing = false)
             }
 
             if (entry.sha256.isNotBlank()) {
-                val actual = OtaPaths.sha256(target, OtaController.cancelFlag)
+                val actual = OtaPaths.sha256(target, OtaController.cancelFlag) { pct ->
+                    OtaController.update(
+                        OtaSnapshot(
+                            phase = OtaPhase.VERIFYING,
+                            title = getString(R.string.status_hashing),
+                            detail = target.name,
+                            chipText = chip,
+                            progress = pct,
+                            progressText = "$pct%",
+                            entry = entry,
+                            packageFile = target
+                        )
+                    )
+                    if (pct % 10 == 0 || pct == 100) {
+                        updateProgressNotification(
+                            title = getString(R.string.status_hashing),
+                            detail = "$pct% • ${target.name}",
+                            progress = pct,
+                            indeterminate = false,
+                            cancellable = true
+                        )
+                    }
+                }
                 if (!actual.equals(entry.sha256, ignoreCase = true)) {
                     target.delete()
                     throw SecurityException(
@@ -358,22 +408,28 @@ class OtaDownloadService : Service() {
             )
             stopSelf()
         } catch (_: InterruptedException) {
-            partFile.delete()
-            finishCancelled(entry, chip)
+            if (downloadComplete) {
+                finishCancelled(entry, chip, null)
+            } else {
+                finishCancelled(entry, chip, partFile)
+            }
         } catch (t: Throwable) {
-            partFile.delete()
             if (OtaController.cancelFlag.get()) {
-                finishCancelled(entry, chip)
+                finishCancelled(entry, chip, if (downloadComplete) null else partFile)
                 return
             }
             if (existing != null) {
                 existing.delete()
+            } else if (downloadComplete) {
+                target.delete()
             }
+            val resumablePart = if (!downloadComplete && partFile.isFile && partFile.length() > 0L) partFile else null
             finishError(
                 title = getString(R.string.notif_error_title),
                 message = t.message ?: t.javaClass.simpleName,
                 entry = entry,
-                chip = chip
+                chip = chip,
+                resumablePart = resumablePart
             )
         }
     }
@@ -518,7 +574,13 @@ class OtaDownloadService : Service() {
 
             // TWRP skips misc/uncrypt BCB args from Android, so hand off via OpenRecoveryScript.
             // Trailing newline is required because TWRP's parser truncates the final char otherwise.
-            val script = "install ${file.absolutePath}\n"
+            // Cleanup and log capture run only if `install` succeeds (a non-zero install halts ORS).
+            val script = buildString {
+                append("install ").append(file.absolutePath).append('\n')
+                append("cmd rm -f ").append(file.absolutePath).append('\n')
+                append("cmd cp /tmp/recovery.log ").append(OtaPaths.LAST_FLASH_LOG.absolutePath).append('\n')
+                append("cmd chmod 644 ").append(OtaPaths.LAST_FLASH_LOG.absolutePath).append('\n')
+            }
             FileOutputStream(orsFile, false).use { output ->
                 output.write(script.toByteArray(Charsets.UTF_8))
                 output.flush()
@@ -529,6 +591,7 @@ class OtaDownloadService : Service() {
 
             val pm = getSystemService(PowerManager::class.java)
                 ?: throw IllegalStateException("PowerManager unavailable")
+            OtaPrefs.recordPendingInstall(this, file, activeEntry ?: OtaController.snapshot.entry)
             pm.reboot("recovery")
         } catch (t: Throwable) {
             if (wroteScript) {
@@ -547,42 +610,80 @@ class OtaDownloadService : Service() {
     private fun downloadFile(
         url: String,
         dest: File,
+        resumeFrom: Long,
         expectedSize: Long,
         filename: String,
         chip: String?,
-        entry: UpdateEntry
+        entry: UpdateEntry,
+        retried: Boolean
     ) {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 30_000
             instanceFollowRedirects = true
+            if (resumeFrom > 0L) {
+                setRequestProperty("Range", "bytes=$resumeFrom-")
+            }
         }
         try {
             val code = conn.responseCode
+            if (code == 416 && resumeFrom > 0L && !retried) {
+                conn.disconnect()
+                dest.delete()
+                OtaPrefs.recordPartMeta(this, dest, url, expectedSize)
+                downloadFile(url, dest, 0L, expectedSize, filename, chip, entry, retried = true)
+                return
+            }
             if (code !in 200..299) {
                 throw IllegalStateException("HTTP $code downloading package")
             }
-            val total = conn.contentLengthLong.takeIf { it > 0L } ?: expectedSize
-            var downloaded = 0L
+
+            val append = resumeFrom > 0L && code == HttpURLConnection.HTTP_PARTIAL
+            val startOffset = if (append) resumeFrom else 0L
+            val contentLen = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
+            val total = when {
+                append && contentLen > 0L -> startOffset + contentLen
+                contentLen > 0L -> contentLen
+                else -> expectedSize
+            }
+            if (total > 0L) {
+                OtaPrefs.recordPartMeta(this, dest, url, total)
+            }
+
+            var downloaded = startOffset
+            var lastSpeedBytes = startOffset
+            var lastSpeedMs = System.currentTimeMillis()
+            var speedText = ""
             var lastUiMs = 0L
             var lastNotifMs = 0L
 
             BufferedInputStream(conn.inputStream).use { input ->
-                FileOutputStream(dest).use { output ->
+                FileOutputStream(dest, append).use { output ->
                     val buf = ByteArray(64 * 1024)
                     var read: Int
                     while (input.read(buf).also { read = it } != -1) {
-                        if (OtaController.cancelFlag.get()) return
+                        if (OtaController.cancelFlag.get()) {
+                            output.flush()
+                            output.fd.sync()
+                            return
+                        }
                         output.write(buf, 0, read)
                         downloaded += read
                         val now = System.currentTimeMillis()
+                        val elapsedSpeed = now - lastSpeedMs
+                        if (elapsedSpeed >= 750L) {
+                            val bps = ((downloaded - lastSpeedBytes) * 1000.0) / elapsedSpeed
+                            speedText = " • ${OtaPaths.formatSpeed(bps)}"
+                            lastSpeedBytes = downloaded
+                            lastSpeedMs = now
+                        }
                         if (now - lastUiMs > 150L) {
                             lastUiMs = now
                             val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else -1
                             val text = if (total > 0L) {
-                                "$pct%  •  ${OtaPaths.formatBytes(downloaded)} / ${OtaPaths.formatBytes(total)}"
+                                "$pct%  •  ${OtaPaths.formatBytes(downloaded)} / ${OtaPaths.formatBytes(total)}$speedText"
                             } else {
-                                OtaPaths.formatBytes(downloaded)
+                                "${OtaPaths.formatBytes(downloaded)}$speedText"
                             }
                             OtaController.update(
                                 OtaSnapshot(
@@ -592,7 +693,8 @@ class OtaDownloadService : Service() {
                                     chipText = chip,
                                     progress = pct,
                                     progressText = text,
-                                    entry = entry
+                                    entry = entry,
+                                    packageFile = dest
                                 )
                             )
                         }
@@ -600,9 +702,9 @@ class OtaDownloadService : Service() {
                             lastNotifMs = now
                             val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
                             val text = if (total > 0L) {
-                                "$pct% • ${OtaPaths.formatBytes(downloaded)} / ${OtaPaths.formatBytes(total)}"
+                                "$pct% • ${OtaPaths.formatBytes(downloaded)} / ${OtaPaths.formatBytes(total)}$speedText"
                             } else {
-                                OtaPaths.formatBytes(downloaded)
+                                "${OtaPaths.formatBytes(downloaded)}$speedText"
                             }
                             updateProgressNotification(
                                 title = getString(R.string.status_downloading),
@@ -693,27 +795,59 @@ class OtaDownloadService : Service() {
         )
     }
 
-    private fun finishCancelled(entry: UpdateEntry?, chip: String?) {
+    private fun finishCancelled(entry: UpdateEntry?, chip: String?, partFile: File? = null) {
+        val bytes = partFile?.takeIf { it.isFile }?.length() ?: 0L
+        val total = entry?.size ?: 0L
+        val pct = if (bytes > 0L && total > 0L) ((bytes * 100L) / total).toInt().coerceIn(0, 100) else -1
+        val progressText = if (bytes > 0L && total > 0L) {
+            "$pct%  •  ${OtaPaths.formatBytes(bytes)} / ${OtaPaths.formatBytes(total)} • Paused"
+        } else if (bytes > 0L) {
+            "${OtaPaths.formatBytes(bytes)} downloaded • Paused"
+        } else {
+            null
+        }
         OtaController.update(
             OtaSnapshot(
                 phase = OtaPhase.CANCELLED,
-                title = getString(R.string.status_cancelled),
+                title = getString(if (bytes > 0L) R.string.status_paused else R.string.status_cancelled),
                 chipText = chip,
-                entry = entry
+                progress = pct,
+                progressText = progressText,
+                entry = entry,
+                packageFile = partFile?.takeIf { it.isFile && it.length() > 0L }
             )
         )
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    private fun finishError(title: String, message: String, entry: UpdateEntry?, chip: String?) {
+    private fun finishError(
+        title: String,
+        message: String,
+        entry: UpdateEntry?,
+        chip: String?,
+        resumablePart: File? = null
+    ) {
+        val bytes = resumablePart?.takeIf { it.isFile }?.length() ?: 0L
+        val total = entry?.size ?: 0L
+        val pct = if (bytes > 0L && total > 0L) ((bytes * 100L) / total).toInt().coerceIn(0, 100) else -1
+        val progressText = if (bytes > 0L && total > 0L) {
+            "$pct%  •  ${OtaPaths.formatBytes(bytes)} / ${OtaPaths.formatBytes(total)}"
+        } else if (bytes > 0L) {
+            "${OtaPaths.formatBytes(bytes)} downloaded"
+        } else {
+            null
+        }
         OtaController.update(
             OtaSnapshot(
                 phase = OtaPhase.ERROR,
                 title = title,
                 detail = message,
                 chipText = chip,
-                entry = entry
+                progress = pct,
+                progressText = progressText,
+                entry = entry,
+                packageFile = resumablePart
             )
         )
         stopForeground(STOP_FOREGROUND_REMOVE)
