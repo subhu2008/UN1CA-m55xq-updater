@@ -20,7 +20,7 @@ Works while keeping APKs signed with **`aosp_platform`** (zero wipe) and verifyi
 CI outputs `UnicaOTA-unsigned.apk` and `UnicaOTA-debug.apk` — no private keys live in this repo.
 When bundling into `UN1CA-m55xq`:
 1. Sign `UnicaOTA-unsigned.apk` with `signapk` using `aosp_platform.{x509.pem,pk8}` (or `unica_platform` if ever switched) and install to `/system/priv-app/UnicaOTA/UnicaOTA.apk`.
-2. Install `module/privapp-permissions-io.subhu2008.unicaota.xml` to `/system/etc/permissions/`.
+2. Install `module/privapp-permissions-io.unicaota.updater.xml` to `/system/etc/permissions/`.
 3. Emit `ro.unica.variant=m55|f55|m55s` in the ROM build and publish `{variant}.json` to `https://raw.githubusercontent.com/subhu2008/UN1CA-m55xq/ota/{variant}.json`.
 
 ## Manifest format (`m55.json` / `f55.json` / `m55s.json`)

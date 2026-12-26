@@ -4,15 +4,15 @@ plugins {
 }
 
 android {
-    namespace = "io.subhu2008.unicaota"
+    namespace = "io.unicaota.updater"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "io.subhu2008.unicaota"
+        applicationId = "io.unicaota.updater"
         minSdk = 34
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.6.0"
+        versionCode = 8
+        versionName = "1.7.0"
     }
 
     buildTypes {

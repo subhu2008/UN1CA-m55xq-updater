@@ -1,4 +1,4 @@
-package io.subhu2008.unicaota
+package io.unicaota.updater
 
 import android.content.Context
 import android.os.Handler

@@ -1,4 +1,4 @@
-package io.subhu2008.unicaota
+package io.unicaota.updater
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -24,11 +24,11 @@ import java.util.concurrent.Executors
 
 class OtaDownloadService : Service() {
     companion object {
-        const val ACTION_DOWNLOAD_OR_VERIFY = "io.subhu2008.unicaota.action.DOWNLOAD_OR_VERIFY"
-        const val ACTION_VERIFY_LOCAL = "io.subhu2008.unicaota.action.VERIFY_LOCAL"
-        const val ACTION_CANCEL = "io.subhu2008.unicaota.action.CANCEL"
-        const val ACTION_REMOVE = "io.subhu2008.unicaota.action.REMOVE"
-        const val ACTION_INSTALL = "io.subhu2008.unicaota.action.INSTALL"
+        const val ACTION_DOWNLOAD_OR_VERIFY = "io.unicaota.updater.action.DOWNLOAD_OR_VERIFY"
+        const val ACTION_VERIFY_LOCAL = "io.unicaota.updater.action.VERIFY_LOCAL"
+        const val ACTION_CANCEL = "io.unicaota.updater.action.CANCEL"
+        const val ACTION_REMOVE = "io.unicaota.updater.action.REMOVE"
+        const val ACTION_INSTALL = "io.unicaota.updater.action.INSTALL"
 
         const val EXTRA_CONFIRM_INSTALL = "confirm_install"
 

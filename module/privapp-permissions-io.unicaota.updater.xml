@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>
-    <privapp-permissions package="io.subhu2008.unicaota">
+    <privapp-permissions package="io.unicaota.updater">
         <permission name="android.permission.ACCESS_CACHE_FILESYSTEM" />
         <permission name="android.permission.REBOOT" />
         <permission name="android.permission.RECOVERY" />
