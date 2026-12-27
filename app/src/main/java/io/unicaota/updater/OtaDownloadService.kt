@@ -296,8 +296,8 @@ class OtaDownloadService : Service() {
             else R.string.update_type_full
         )
         val existing = OtaPaths.findExistingZip(this, entry)
-        var target = existing ?: OtaPaths.resolveTargetFile(this, entry.filename)
-        val partFile = File(target.parentFile, "${target.name}.part")
+        var target = existing ?: File(OtaPaths.PRIMARY_DIR, OtaPaths.safeName(entry.filename))
+        var partFile = File(target.parentFile, "${target.name}.part")
         val url = entry.primaryKeyUrl
         var downloadComplete = false
         try {
@@ -307,6 +307,8 @@ class OtaDownloadService : Service() {
                 target = existing
                 publishVerifying(target.name, chip, entry, isLocal = false, reusing = true)
             } else {
+                target = OtaPaths.resolveTargetFile(this, entry.filename)
+                partFile = File(target.parentFile, "${target.name}.part")
                 val canResume = partFile.isFile &&
                     partFile.length() > 0L &&
                     (entry.size <= 0L || partFile.length() < entry.size) &&
@@ -480,10 +482,12 @@ class OtaDownloadService : Service() {
     }
 
     private fun handleVerifyLocal(uri: Uri, displayName: String, uriSize: Long) {
-        val target = OtaPaths.resolveTargetFile(this, displayName)
+        var target: File? = null
         try {
+            val resolved = OtaPaths.resolveTargetFile(this, displayName)
+            target = resolved
             OtaPaths.clearOtherFiles(this, null)
-            val parent = target.parentFile
+            val parent = resolved.parentFile
             if (uriSize > 0L && parent != null &&
                 parent.usableSpace < uriSize + (64L * 1024L * 1024L)
             ) {
@@ -498,7 +502,7 @@ class OtaDownloadService : Service() {
                     title = getString(R.string.status_copying),
                     detail = displayName,
                     progress = if (uriSize > 0L) 0 else -1,
-                    packageFile = target,
+                    packageFile = resolved,
                     isLocal = true
                 )
             )
@@ -507,12 +511,12 @@ class OtaDownloadService : Service() {
             var lastUiMs = 0L
             var lastNotifMs = 0L
             contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(target).use { output ->
+                FileOutputStream(resolved).use { output ->
                     val buf = ByteArray(64 * 1024)
                     var n: Int
                     while (input.read(buf).also { n = it } != -1) {
                         if (OtaController.cancelFlag.get()) {
-                            target.delete()
+                            resolved.delete()
                             finishCancelled(null, null)
                             return
                         }
@@ -534,7 +538,7 @@ class OtaDownloadService : Service() {
                                     detail = displayName,
                                     progress = pct,
                                     progressText = text,
-                                    packageFile = target,
+                                    packageFile = resolved,
                                     isLocal = true
                                 )
                             )
@@ -555,32 +559,32 @@ class OtaDownloadService : Service() {
                     output.fd.sync()
                 }
             } ?: throw IllegalStateException("Unable to open selected file")
-            target.setReadable(true, false)
+            resolved.setReadable(true, false)
 
-            publishVerifying(target.name, null, null, isLocal = true, reusing = false)
-            verifyOtaPackage(target, null, null, isLocal = true)
+            publishVerifying(resolved.name, null, null, isLocal = true, reusing = false)
+            verifyOtaPackage(resolved, null, null, isLocal = true)
 
             OtaController.update(
                 OtaSnapshot(
                     phase = OtaPhase.READY,
                     title = getString(R.string.status_ready),
-                    detail = "${getString(R.string.detail_verified)}\n${target.absolutePath}",
-                    packageFile = target,
+                    detail = "${getString(R.string.detail_verified)}\n${resolved.absolutePath}",
+                    packageFile = resolved,
                     isLocal = true
                 )
             )
             stopForeground(STOP_FOREGROUND_REMOVE)
             postStatusNotification(
                 title = getString(R.string.notif_ready_title),
-                text = "${target.name} • ${OtaPaths.formatBytes(target.length())}",
-                readyFile = target
+                text = "${resolved.name} • ${OtaPaths.formatBytes(resolved.length())}",
+                readyFile = resolved
             )
             stopSelf()
         } catch (_: InterruptedException) {
-            target.delete()
+            target?.delete()
             finishCancelled(null, null)
         } catch (t: Throwable) {
-            target.delete()
+            target?.delete()
             if (OtaController.cancelFlag.get()) {
                 finishCancelled(null, null)
                 return

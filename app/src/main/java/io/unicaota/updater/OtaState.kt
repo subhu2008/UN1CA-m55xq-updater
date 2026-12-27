@@ -54,11 +54,10 @@ object OtaPaths {
                 return PRIMARY_DIR
             }
         }
-        val fallbackDir = File(context.filesDir, "ota")
-        fallbackDir.mkdirs()
-        fallbackDir.setReadable(true, false)
-        fallbackDir.setExecutable(true, false)
-        return fallbackDir
+        throw IllegalStateException(
+            "Staging directory ${PRIMARY_DIR.absolutePath} is not writable. " +
+                "Refusing to fall back to encrypted app storage for OpenRecoveryScript."
+        )
     }
 
     fun resolveTargetFile(context: Context, filename: String): File =
@@ -69,12 +68,10 @@ object OtaPaths {
 
     fun findExistingZip(context: Context, entry: UpdateEntry): File? {
         val name = safeName(entry.filename)
-        for (dir in listOf(PRIMARY_DIR, File(context.filesDir, "ota"))) {
-            val candidate = File(dir, name)
-            if (candidate.isFile && candidate.length() > 0L) {
-                if (entry.size <= 0L || candidate.length() == entry.size) {
-                    return candidate
-                }
+        val candidate = File(PRIMARY_DIR, name)
+        if (candidate.isFile && candidate.length() > 0L) {
+            if (entry.size <= 0L || candidate.length() == entry.size) {
+                return candidate
             }
         }
         return null
@@ -82,12 +79,10 @@ object OtaPaths {
 
     fun findExistingPart(context: Context, entry: UpdateEntry): File? {
         val name = "${safeName(entry.filename)}.part"
-        for (dir in listOf(PRIMARY_DIR, File(context.filesDir, "ota"))) {
-            val candidate = File(dir, name)
-            if (candidate.isFile && candidate.length() > 0L) {
-                if (entry.size <= 0L || candidate.length() < entry.size) {
-                    return candidate
-                }
+        val candidate = File(PRIMARY_DIR, name)
+        if (candidate.isFile && candidate.length() > 0L) {
+            if (entry.size <= 0L || candidate.length() < entry.size) {
+                return candidate
             }
         }
         return null

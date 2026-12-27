@@ -422,14 +422,14 @@ class MainActivity : AppCompatActivity() {
             else -> radioGroup.check(R.id.radioIntervalOff)
         }
 
-        val staging = OtaPaths.resolveStagingDir(this)
+        val staging = OtaPaths.PRIMARY_DIR
         val pkgInfo = try {
             packageManager.getPackageInfo(packageName, 0)
         } catch (_: Throwable) {
             null
         }
         aboutText.text = buildString {
-            appendLine("UN1CA Updates ${pkgInfo?.versionName ?: "1.8.0"} ($packageName)")
+            appendLine("UN1CA Updates ${pkgInfo?.versionName ?: "1.9.1"} ($packageName)")
             appendLine("Variant: ${deviceInfo.variant.uppercase(Locale.US)} • ${deviceInfo.device}")
             append("Staging: ${staging.absolutePath} (${OtaPaths.formatBytes(staging.usableSpace)} free)")
         }
@@ -669,7 +669,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showInstallConfirmDialog(file: File) {
         val (batteryPct, charging) = readBatteryStatus()
-        val freeSpace = OtaPaths.resolveStagingDir(this).usableSpace
+        val freeSpace = OtaPaths.PRIMARY_DIR.usableSpace
         val deleteAfter = OtaPrefs.deleteAfterFlash(this)
         val message = buildString {
             appendLine("Your device will restart into recovery (TWRP) to install:")
