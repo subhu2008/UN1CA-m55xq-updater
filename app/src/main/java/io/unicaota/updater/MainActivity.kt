@@ -880,7 +880,7 @@ class MainActivity : AppCompatActivity() {
             val existing = OtaPaths.findExistingZip(this, entry)
             val existingPart = if (existing == null) {
                 OtaPaths.findExistingPart(this, entry)?.takeIf {
-                    OtaPrefs.matchesPartMeta(this, it, entry.urls.first(), entry.size)
+                    OtaPrefs.matchesPartMeta(this, it, entry.primaryKeyUrl, entry.size)
                 }
             } else {
                 null
@@ -970,7 +970,7 @@ class MainActivity : AppCompatActivity() {
         val existing = OtaPaths.findExistingZip(this, entry)
         val existingPart = if (existing == null) {
             OtaPaths.findExistingPart(this, entry)?.takeIf {
-                OtaPrefs.matchesPartMeta(this, it, entry.urls.first(), entry.size)
+                OtaPrefs.matchesPartMeta(this, it, entry.primaryKeyUrl, entry.size)
             }
         } else {
             null

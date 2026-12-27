@@ -20,6 +20,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
@@ -41,6 +42,7 @@ class OtaDownloadService : Service() {
         private const val EXTRA_FILENAME = "filename"
         private const val EXTRA_URL = "url"
         private const val EXTRA_URLS = "urls"
+        private const val EXTRA_PARTS_JSON = "parts_json"
         private const val EXTRA_VERSION = "version"
         private const val EXTRA_PATCH = "patch"
         private const val EXTRA_SIZE = "size"
@@ -65,8 +67,11 @@ class OtaDownloadService : Service() {
                 putExtra(EXTRA_DEVICE, entry.device)
                 putExtra(EXTRA_VARIANT, entry.variant)
                 putExtra(EXTRA_FILENAME, entry.filename)
-                putExtra(EXTRA_URL, entry.urls.first())
+                putExtra(EXTRA_URL, entry.urls.firstOrNull().orEmpty())
                 putStringArrayListExtra(EXTRA_URLS, ArrayList(entry.urls))
+                if (entry.parts.isNotEmpty()) {
+                    putExtra(EXTRA_PARTS_JSON, UpdateManifest.encodePartsJson(entry.parts))
+                }
                 putExtra(EXTRA_VERSION, entry.version)
                 putExtra(EXTRA_PATCH, entry.patch)
                 putExtra(EXTRA_SIZE, entry.size)
@@ -139,7 +144,8 @@ class OtaDownloadService : Service() {
                     ?.filter { it.startsWith("https://") }
                     ?.takeIf { it.isNotEmpty() }
                     ?: listOfNotNull(intent.getStringExtra(EXTRA_URL)?.takeIf { it.startsWith("https://") })
-                if (urls.isEmpty()) return START_NOT_STICKY
+                val parts = UpdateManifest.parsePartsJson(intent.getStringExtra(EXTRA_PARTS_JSON).orEmpty())
+                if (urls.isEmpty() && parts.isEmpty()) return START_NOT_STICKY
                 val entry = UpdateEntry(
                     id = intent.getStringExtra(EXTRA_ID).orEmpty(),
                     device = intent.getStringExtra(EXTRA_DEVICE).orEmpty(),
@@ -153,7 +159,8 @@ class OtaDownloadService : Service() {
                     sourceTimestamp = intent.getLongExtra(EXTRA_SOURCE_TIMESTAMP, 0L),
                     sha256 = intent.getStringExtra(EXTRA_SHA256).orEmpty(),
                     urls = urls,
-                    changelog = intent.getStringExtra(EXTRA_CHANGELOG).orEmpty()
+                    changelog = intent.getStringExtra(EXTRA_CHANGELOG).orEmpty(),
+                    parts = parts
                 )
                 activeEntry = entry
                 OtaController.cancelFlag.set(false)
@@ -291,7 +298,7 @@ class OtaDownloadService : Service() {
         val existing = OtaPaths.findExistingZip(this, entry)
         var target = existing ?: OtaPaths.resolveTargetFile(this, entry.filename)
         val partFile = File(target.parentFile, "${target.name}.part")
-        val url = entry.urls.first()
+        val url = entry.primaryKeyUrl
         var downloadComplete = false
         try {
             if (existing != null) {
@@ -351,7 +358,11 @@ class OtaDownloadService : Service() {
 
                 OtaPrefs.savePartEntry(this, entry)
                 OtaPrefs.recordPartMeta(this, partFile, url, entry.size)
-                downloadWithMirrors(entry.urls, partFile, resumeFrom, entry.size, entry.filename, chip, entry)
+                if (entry.isSplit) {
+                    downloadSplitParts(entry.parts, partFile, entry.size, entry.filename, chip, entry)
+                } else {
+                    downloadWithMirrors(entry.urls, partFile, resumeFrom, entry.size, entry.filename, chip, entry)
+                }
                 if (OtaController.cancelFlag.get()) {
                     finishCancelled(entry, chip, partFile)
                     return
@@ -648,6 +659,212 @@ class OtaDownloadService : Service() {
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    private fun truncateFileTo(file: File, length: Long) {
+        if (!file.exists()) return
+        RandomAccessFile(file, "rw").use { raf ->
+            if (raf.length() > length) {
+                raf.setLength(length)
+            }
+        }
+    }
+
+    private fun downloadSplitParts(
+        parts: List<UpdatePart>,
+        dest: File,
+        expectedTotalSize: Long,
+        filename: String,
+        chip: String?,
+        entry: UpdateEntry
+    ) {
+        val total = if (expectedTotalSize > 0L) expectedTotalSize else parts.sumOf { it.size.coerceAtLeast(0L) }
+        val totalParts = parts.size
+        var partStart = 0L
+        var lastSpeedBytes = if (dest.isFile) dest.length() else 0L
+        var lastSpeedMs = System.currentTimeMillis()
+        var speedText = ""
+        var lastUiMs = 0L
+        var lastNotifMs = 0L
+
+        for ((index, part) in parts.withIndex()) {
+            if (OtaController.cancelFlag.get()) return
+            val partSize = part.size
+            val existingLen = if (dest.isFile) dest.length() else 0L
+            if (partSize > 0L && existingLen >= partStart + partSize) {
+                partStart += partSize
+                continue
+            }
+
+            var lastError: Throwable? = null
+            var partDone = false
+            for (attempt in 1..3) {
+                if (OtaController.cancelFlag.get()) return
+                val curLen = if (dest.isFile) dest.length() else 0L
+                val inPartOffset = (curLen - partStart).coerceAtLeast(0L)
+                try {
+                    OtaPrefs.recordPartMeta(this, dest, entry.primaryKeyUrl, total)
+                    val written = downloadSingleSplitPart(
+                        partUrl = part.url,
+                        partIndex = index + 1,
+                        totalParts = totalParts,
+                        partStart = partStart,
+                        expectedPartSize = partSize,
+                        inPartOffset = inPartOffset,
+                        totalSize = total,
+                        dest = dest,
+                        filename = filename,
+                        chip = chip,
+                        entry = entry,
+                        onProgressSample = { downloaded ->
+                            val now = System.currentTimeMillis()
+                            val elapsedSpeed = now - lastSpeedMs
+                            if (elapsedSpeed >= 750L) {
+                                val bps = ((downloaded - lastSpeedBytes) * 1000.0) / elapsedSpeed
+                                speedText = " • ${OtaPaths.formatSpeed(bps)}"
+                                lastSpeedBytes = downloaded
+                                lastSpeedMs = now
+                            }
+                            if (now - lastUiMs > 150L) {
+                                lastUiMs = now
+                                val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else -1
+                                val text = if (total > 0L) {
+                                    "$pct%  •  ${OtaPaths.formatBytes(downloaded)} / ${OtaPaths.formatBytes(total)}$speedText"
+                                } else {
+                                    "${OtaPaths.formatBytes(downloaded)}$speedText"
+                                }
+                                OtaController.update(
+                                    OtaSnapshot(
+                                        phase = OtaPhase.DOWNLOADING,
+                                        title = getString(R.string.status_downloading),
+                                        detail = "$filename (Part ${index + 1}/$totalParts)",
+                                        chipText = chip,
+                                        progress = pct,
+                                        progressText = text,
+                                        entry = entry,
+                                        packageFile = dest
+                                    )
+                                )
+                            }
+                            if (now - lastNotifMs > 500L) {
+                                lastNotifMs = now
+                                val pct = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else 0
+                                val text = if (total > 0L) {
+                                    "Part ${index + 1}/$totalParts • $pct% • ${OtaPaths.formatBytes(downloaded)} / ${OtaPaths.formatBytes(total)}$speedText"
+                                } else {
+                                    "Part ${index + 1}/$totalParts • ${OtaPaths.formatBytes(downloaded)}$speedText"
+                                }
+                                updateProgressNotification(
+                                    title = getString(R.string.status_downloading),
+                                    detail = text,
+                                    progress = pct,
+                                    indeterminate = total <= 0L,
+                                    cancellable = true
+                                )
+                            }
+                        }
+                    )
+                    if (OtaController.cancelFlag.get()) return
+                    if (partSize > 0L && written != partSize) {
+                        throw IllegalStateException("Part ${index + 1}/$totalParts incomplete ($written/$partSize bytes)")
+                    }
+                    partStart += written
+                    partDone = true
+                    break
+                } catch (t: Throwable) {
+                    if (OtaController.cancelFlag.get()) return
+                    lastError = t
+                    if (attempt < 3) {
+                        val backoffMs = 1000L * (1L shl (attempt - 1))
+                        try {
+                            Thread.sleep(backoffMs)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                    }
+                }
+            }
+            if (!partDone) {
+                throw lastError ?: IllegalStateException("Failed downloading part ${index + 1}/$totalParts")
+            }
+        }
+        if (total > 0L && dest.length() != total) {
+            throw IllegalStateException(
+                "Merged package size mismatch (${OtaPaths.formatBytes(dest.length())} vs ${OtaPaths.formatBytes(total)})"
+            )
+        }
+    }
+
+    private fun downloadSingleSplitPart(
+        partUrl: String,
+        partIndex: Int,
+        totalParts: Int,
+        partStart: Long,
+        expectedPartSize: Long,
+        inPartOffset: Long,
+        totalSize: Long,
+        dest: File,
+        filename: String,
+        chip: String?,
+        entry: UpdateEntry,
+        onProgressSample: (Long) -> Unit,
+        retried: Boolean = false
+    ): Long {
+        val conn = (URL(partUrl).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 30_000
+            instanceFollowRedirects = true
+            if (inPartOffset > 0L) {
+                setRequestProperty("Range", "bytes=$inPartOffset-")
+            }
+        }
+        try {
+            val code = conn.responseCode
+            if (code == 416 && inPartOffset > 0L && !retried) {
+                conn.disconnect()
+                truncateFileTo(dest, partStart)
+                return downloadSingleSplitPart(
+                    partUrl, partIndex, totalParts, partStart, expectedPartSize,
+                    0L, totalSize, dest, filename, chip, entry, onProgressSample, retried = true
+                )
+            }
+            if (code !in 200..299) {
+                throw IllegalStateException("HTTP $code downloading part $partIndex/$totalParts")
+            }
+
+            val append = inPartOffset > 0L && code == HttpURLConnection.HTTP_PARTIAL
+            val effectiveOffset = if (append) inPartOffset else 0L
+            if (!append) {
+                truncateFileTo(dest, partStart)
+            }
+            var downloaded = partStart + effectiveOffset
+            var partBytes = effectiveOffset
+            BufferedInputStream(conn.inputStream).use { input ->
+                FileOutputStream(dest, dest.exists() && partStart + effectiveOffset > 0L).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    var read: Int
+                    while (input.read(buf).also { read = it } != -1) {
+                        if (OtaController.cancelFlag.get()) {
+                            output.flush()
+                            output.fd.sync()
+                            return partBytes
+                        }
+                        output.write(buf, 0, read)
+                        partBytes += read
+                        downloaded += read
+                        onProgressSample(downloaded)
+                    }
+                    output.flush()
+                    output.fd.sync()
+                }
+            }
+            if (expectedPartSize > 0L && partBytes != expectedPartSize) {
+                throw IllegalStateException("Part $partIndex/$totalParts truncated ($partBytes/$expectedPartSize bytes)")
+            }
+            return partBytes
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun downloadWithMirrors(

@@ -45,6 +45,7 @@ object OtaPrefs {
     private const val KEY_PART_ENTRY_SOURCE_TS = "part_entry_source_ts"
     private const val KEY_PART_ENTRY_SHA256 = "part_entry_sha256"
     private const val KEY_PART_ENTRY_URLS = "part_entry_urls"
+    private const val KEY_PART_ENTRY_PARTS = "part_entry_parts"
     private const val KEY_PART_ENTRY_CHANGELOG = "part_entry_changelog"
 
     private const val KEY_MANIFEST_BASE_URL = "manifest_base_url"
@@ -187,6 +188,7 @@ object OtaPrefs {
             .remove(KEY_PART_ENTRY_SOURCE_TS)
             .remove(KEY_PART_ENTRY_SHA256)
             .remove(KEY_PART_ENTRY_URLS)
+            .remove(KEY_PART_ENTRY_PARTS)
             .remove(KEY_PART_ENTRY_CHANGELOG)
             .apply()
     }
@@ -204,6 +206,7 @@ object OtaPrefs {
             .putLong(KEY_PART_ENTRY_SOURCE_TS, entry.sourceTimestamp)
             .putString(KEY_PART_ENTRY_SHA256, entry.sha256)
             .putString(KEY_PART_ENTRY_URLS, entry.urls.joinToString("\n"))
+            .putString(KEY_PART_ENTRY_PARTS, UpdateManifest.encodePartsJson(entry.parts))
             .putString(KEY_PART_ENTRY_CHANGELOG, entry.changelog)
             .apply()
     }
@@ -215,7 +218,8 @@ object OtaPrefs {
             .lines()
             .map { it.trim() }
             .filter { it.startsWith("https://") }
-        if (filename.isBlank() || urls.isEmpty()) return null
+        val parts = UpdateManifest.parsePartsJson(p.getString(KEY_PART_ENTRY_PARTS, "").orEmpty())
+        if (filename.isBlank() || (urls.isEmpty() && parts.isEmpty())) return null
         return UpdateEntry(
             id = p.getString(KEY_PART_ENTRY_ID, "").orEmpty(),
             device = p.getString(KEY_PART_ENTRY_DEVICE, "").orEmpty(),
@@ -229,7 +233,8 @@ object OtaPrefs {
             sourceTimestamp = p.getLong(KEY_PART_ENTRY_SOURCE_TS, 0L),
             sha256 = p.getString(KEY_PART_ENTRY_SHA256, "").orEmpty(),
             urls = urls,
-            changelog = p.getString(KEY_PART_ENTRY_CHANGELOG, "").orEmpty()
+            changelog = p.getString(KEY_PART_ENTRY_CHANGELOG, "").orEmpty(),
+            parts = parts
         )
     }
 

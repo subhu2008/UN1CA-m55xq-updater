@@ -1,6 +1,13 @@
 package io.unicaota.updater
 
+import org.json.JSONArray
 import org.json.JSONObject
+
+data class UpdatePart(
+    val url: String,
+    val size: Long,
+    val sha256: String
+)
 
 data class UpdateEntry(
     val id: String,
@@ -15,8 +22,12 @@ data class UpdateEntry(
     val sourceTimestamp: Long,
     val sha256: String,
     val urls: List<String>,
-    val changelog: String
-)
+    val changelog: String,
+    val parts: List<UpdatePart> = emptyList()
+) {
+    val isSplit: Boolean get() = parts.isNotEmpty()
+    val primaryKeyUrl: String get() = parts.firstOrNull()?.url ?: urls.firstOrNull().orEmpty()
+}
 
 data class UpdateCandidates(
     val incremental: UpdateEntry?,
@@ -27,6 +38,47 @@ data class UpdateCandidates(
 }
 
 object UpdateManifest {
+    fun parsePartsJson(raw: String): List<UpdatePart> {
+        if (raw.isBlank()) return emptyList()
+        return try {
+            parsePartsArray(JSONArray(raw))
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun encodePartsJson(parts: List<UpdatePart>): String {
+        if (parts.isEmpty()) return ""
+        val arr = JSONArray()
+        for (p in parts) {
+            arr.put(
+                JSONObject()
+                    .put("url", p.url)
+                    .put("size", p.size)
+                    .put("sha256", p.sha256)
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun parsePartsArray(partsJson: JSONArray?): List<UpdatePart> {
+        if (partsJson == null) return emptyList()
+        val parts = mutableListOf<UpdatePart>()
+        for (j in 0 until partsJson.length()) {
+            val partObj = partsJson.optJSONObject(j) ?: continue
+            val u = partObj.optString("url")
+            if (!u.startsWith("https://")) return emptyList()
+            parts.add(
+                UpdatePart(
+                    url = u,
+                    size = partObj.optLong("size", 0L),
+                    sha256 = partObj.optString("sha256").lowercase()
+                )
+            )
+        }
+        return parts
+    }
+
     fun parse(json: String): List<UpdateEntry> {
         val root = JSONObject(json)
         val arr = root.optJSONArray("response") ?: return emptyList()
@@ -41,7 +93,10 @@ object UpdateManifest {
                     if (u.startsWith("https://")) urls.add(u)
                 }
             }
-            if (urls.isEmpty()) continue
+            val parts = parsePartsArray(obj.optJSONArray("parts"))
+            if (urls.isEmpty() && parts.isEmpty()) continue
+            val rawSize = obj.optLong("size", 0L)
+            val totalSize = if (rawSize > 0L) rawSize else parts.sumOf { it.size.coerceAtLeast(0L) }
             entries.add(
                 UpdateEntry(
                     id = obj.optString("id"),
@@ -50,13 +105,14 @@ object UpdateManifest {
                     version = obj.optString("version"),
                     filename = obj.optString("filename"),
                     patch = obj.optString("patch"),
-                    size = obj.optLong("size", 0L),
+                    size = totalSize,
                     datetime = obj.optLong("datetime", 0L),
                     incremental = obj.optBoolean("incremental", false),
                     sourceTimestamp = obj.optLong("source_timestamp", 0L),
                     sha256 = obj.optString("sha256").lowercase(),
                     urls = urls,
-                    changelog = obj.optString("changelog")
+                    changelog = obj.optString("changelog"),
+                    parts = parts
                 )
             )
         }
