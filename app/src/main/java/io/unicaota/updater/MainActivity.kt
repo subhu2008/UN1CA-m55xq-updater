@@ -2,18 +2,23 @@ package io.unicaota.updater
 
 import android.Manifest
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.transition.AutoTransition
 import android.transition.TransitionManager
+import android.view.LayoutInflater
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.RadioGroup
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -24,11 +29,15 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.ImageViewCompat
 import com.google.android.material.appbar.AppBarLayout
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.textfield.TextInputEditText
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -50,7 +59,20 @@ class MainActivity : AppCompatActivity() {
         ERROR
     }
 
+    private enum class Tab {
+        UPDATES,
+        FULL_BUILDS,
+        HISTORY
+    }
+
+    private lateinit var rootContainer: View
     private lateinit var contentContainer: LinearLayout
+    private lateinit var tabUpdates: LinearLayout
+    private lateinit var tabFullBuilds: LinearLayout
+    private lateinit var tabHistory: LinearLayout
+    private lateinit var bottomBar: View
+    private lateinit var bottomNav: BottomNavigationView
+
     private lateinit var statusIconBg: FrameLayout
     private lateinit var statusIcon: ImageView
     private lateinit var updateChip: TextView
@@ -76,12 +98,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPrimary: MaterialButton
     private lateinit var btnRemove: ImageButton
 
+    private lateinit var fullBuildsProgress: LinearProgressIndicator
+    private lateinit var fullBuildsList: LinearLayout
+    private lateinit var fullBuildsEmpty: MaterialCardView
+    private lateinit var btnRefreshFull: MaterialButton
+
+    private lateinit var historyProgress: LinearProgressIndicator
+    private lateinit var historyList: LinearLayout
+    private lateinit var historyEmpty: MaterialCardView
+    private lateinit var btnRefreshHistory: MaterialButton
+
     private lateinit var deviceInfo: DeviceInfo
     private val checkExecutor = Executors.newSingleThreadExecutor()
     private val dateTimeFormat: DateFormat
         get() = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
 
+    private var activeTab = Tab.UPDATES
     private var state = UiState.IDLE
+    private var allManifestEntries: List<UpdateEntry> = emptyList()
+    private var manifestLoaded = false
+    private var manifestLoading = false
     private var availableCandidates: UpdateCandidates? = null
     private var availableUpdate: UpdateEntry? = null
     private var existingUnverifiedFile: File? = null
@@ -103,7 +139,12 @@ class MainActivity : AppCompatActivity() {
         }
 
     private val requestNotifPermission =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) {
+                Snackbar.make(rootContainer, R.string.notif_denied_hint, Snackbar.LENGTH_LONG)
+                    .setAction(R.string.btn_open_settings) { openNotificationSettings() }
+                    .show()
+            }
             val next = pendingAfterNotifPerm
             pendingAfterNotifPerm = null
             next?.invoke()
@@ -111,6 +152,9 @@ class MainActivity : AppCompatActivity() {
 
     private val otaListener: (OtaSnapshot) -> Unit = { snap ->
         applySnapshot(snap)
+        if (activeTab == Tab.FULL_BUILDS && manifestLoaded) {
+            renderFullBuildsTab()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -118,22 +162,23 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
-        val root = findViewById<View>(R.id.rootContainer)
+        rootContainer = findViewById(R.id.rootContainer)
         val appBar = findViewById<AppBarLayout>(R.id.appBar)
         val toolbar = findViewById<MaterialToolbar>(R.id.toolbar)
-        val bottomBar = findViewById<View>(R.id.bottomBar)
-        val baseBottomPad = bottomBar.paddingBottom
-        val baseBottomLeft = bottomBar.paddingLeft
-        val baseBottomRight = bottomBar.paddingRight
+        bottomBar = findViewById(R.id.bottomBar)
+        bottomNav = findViewById(R.id.bottomNav)
         val baseAppBarTop = appBar.paddingTop
-        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+        val baseNavBottom = bottomNav.paddingBottom
+        val baseNavLeft = bottomNav.paddingLeft
+        val baseNavRight = bottomNav.paddingRight
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             appBar.setPadding(bars.left, baseAppBarTop + bars.top, bars.right, 0)
-            bottomBar.setPadding(
-                baseBottomLeft + bars.left,
-                bottomBar.paddingTop,
-                baseBottomRight + bars.right,
-                baseBottomPad + bars.bottom
+            bottomNav.setPadding(
+                baseNavLeft + bars.left,
+                bottomNav.paddingTop,
+                baseNavRight + bars.right,
+                baseNavBottom + bars.bottom
             )
             insets
         }
@@ -142,7 +187,7 @@ class MainActivity : AppCompatActivity() {
         toolbar.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 R.id.menu_check -> {
-                    if (!isBusy(state)) checkForUpdates()
+                    if (!isBusy(state)) checkForUpdates(switchToUpdates = false)
                     true
                 }
                 R.id.menu_local_zip -> {
@@ -151,11 +196,19 @@ class MainActivity : AppCompatActivity() {
                     }
                     true
                 }
+                R.id.menu_settings -> {
+                    showSettingsDialog()
+                    true
+                }
                 else -> false
             }
         }
 
         contentContainer = findViewById(R.id.contentContainer)
+        tabUpdates = findViewById(R.id.tabUpdates)
+        tabFullBuilds = findViewById(R.id.tabFullBuilds)
+        tabHistory = findViewById(R.id.tabHistory)
+
         statusIconBg = findViewById(R.id.statusIconBg)
         statusIcon = findViewById(R.id.statusIcon)
         updateChip = findViewById(R.id.updateChip)
@@ -180,6 +233,27 @@ class MainActivity : AppCompatActivity() {
         btnLocalZipRow = findViewById(R.id.btnLocalZipRow)
         btnPrimary = findViewById(R.id.btnPrimary)
         btnRemove = findViewById(R.id.btnRemove)
+
+        fullBuildsProgress = findViewById(R.id.fullBuildsProgress)
+        fullBuildsList = findViewById(R.id.fullBuildsList)
+        fullBuildsEmpty = findViewById(R.id.fullBuildsEmpty)
+        btnRefreshFull = findViewById(R.id.btnRefreshFull)
+
+        historyProgress = findViewById(R.id.historyProgress)
+        historyList = findViewById(R.id.historyList)
+        historyEmpty = findViewById(R.id.historyEmpty)
+        btnRefreshHistory = findViewById(R.id.btnRefreshHistory)
+
+        bottomNav.setOnItemSelectedListener { item ->
+            val target = when (item.itemId) {
+                R.id.nav_updates -> Tab.UPDATES
+                R.id.nav_full_builds -> Tab.FULL_BUILDS
+                R.id.nav_history -> Tab.HISTORY
+                else -> return@setOnItemSelectedListener false
+            }
+            switchTab(target)
+            true
+        }
 
         typeToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked || updatingToggle || state != UiState.AVAILABLE) return@addOnButtonCheckedListener
@@ -215,6 +289,8 @@ class MainActivity : AppCompatActivity() {
                 pickLocalZip.launch(arrayOf("application/zip", "application/octet-stream"))
             }
         }
+        btnRefreshFull.setOnClickListener { fetchManifestForLists(force = true) }
+        btnRefreshHistory.setOnClickListener { fetchManifestForLists(force = true) }
 
         if (intent?.getBooleanExtra(OtaDownloadService.EXTRA_CONFIRM_INSTALL, false) == true) {
             pendingConfirmInstall = true
@@ -235,6 +311,8 @@ class MainActivity : AppCompatActivity() {
         if (intent.getBooleanExtra(OtaDownloadService.EXTRA_CONFIRM_INSTALL, false)) {
             pendingConfirmInstall = true
             intent.removeExtra(OtaDownloadService.EXTRA_CONFIRM_INSTALL)
+            bottomNav.selectedItemId = R.id.nav_updates
+            switchTab(Tab.UPDATES)
             maybeShowInstallConfirmation()
         }
     }
@@ -253,6 +331,43 @@ class MainActivity : AppCompatActivity() {
         // Do NOT cancel OtaDownloadService here; downloads continue in the background.
         checkExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun switchTab(tab: Tab) {
+        activeTab = tab
+        TransitionManager.beginDelayedTransition(
+            contentContainer,
+            AutoTransition().apply { duration = 180L }
+        )
+        tabUpdates.visibility = if (tab == Tab.UPDATES) View.VISIBLE else View.GONE
+        tabFullBuilds.visibility = if (tab == Tab.FULL_BUILDS) View.VISIBLE else View.GONE
+        tabHistory.visibility = if (tab == Tab.HISTORY) View.VISIBLE else View.GONE
+        bottomBar.visibility = if (tab == Tab.UPDATES) View.VISIBLE else View.GONE
+
+        when (tab) {
+            Tab.FULL_BUILDS -> {
+                if (manifestLoaded) {
+                    renderFullBuildsTab()
+                } else {
+                    fetchManifestForLists(force = false)
+                }
+            }
+            Tab.HISTORY -> {
+                if (manifestLoaded) {
+                    renderHistoryTab()
+                } else {
+                    fetchManifestForLists(force = false)
+                }
+            }
+            Tab.UPDATES -> Unit
+        }
+    }
+
+    private fun openNotificationSettings() {
+        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+        }
+        startActivity(intent)
     }
 
     private fun isBusy(s: UiState): Boolean =
@@ -288,6 +403,59 @@ class MainActivity : AppCompatActivity() {
         val hasLog = OtaPaths.LAST_FLASH_LOG.let { it.isFile && it.canRead() && it.length() > 0L }
         dividerLastFlashLog.visibility = if (hasLog) View.VISIBLE else View.GONE
         btnLastFlashLog.visibility = if (hasLog) View.VISIBLE else View.GONE
+    }
+
+    private fun showSettingsDialog() {
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_settings, null)
+        val editUrl = view.findViewById<TextInputEditText>(R.id.editManifestUrl)
+        val switchWifi = view.findViewById<MaterialSwitch>(R.id.switchWifiOnly)
+        val switchDelete = view.findViewById<MaterialSwitch>(R.id.switchDeleteAfterFlash)
+        val radioGroup = view.findViewById<RadioGroup>(R.id.radioCheckInterval)
+        val aboutText = view.findViewById<TextView>(R.id.settingsAboutText)
+
+        editUrl.setText(OtaPrefs.customManifestBaseUrl(this))
+        switchWifi.isChecked = OtaPrefs.isWifiOnly(this)
+        switchDelete.isChecked = OtaPrefs.deleteAfterFlash(this)
+        when (OtaPrefs.checkInterval(this)) {
+            UpdateCheckJobService.INTERVAL_DAILY -> radioGroup.check(R.id.radioIntervalDaily)
+            UpdateCheckJobService.INTERVAL_WEEKLY -> radioGroup.check(R.id.radioIntervalWeekly)
+            else -> radioGroup.check(R.id.radioIntervalOff)
+        }
+
+        val staging = OtaPaths.resolveStagingDir(this)
+        val pkgInfo = try {
+            packageManager.getPackageInfo(packageName, 0)
+        } catch (_: Throwable) {
+            null
+        }
+        aboutText.text = buildString {
+            appendLine("UN1CA Updates ${pkgInfo?.versionName ?: "1.8.0"} ($packageName)")
+            appendLine("Variant: ${deviceInfo.variant.uppercase(Locale.US)} • ${deviceInfo.device}")
+            append("Staging: ${staging.absolutePath} (${OtaPaths.formatBytes(staging.usableSpace)} free)")
+        }
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.settings_title)
+            .setView(view)
+            .setNegativeButton(R.string.btn_cancel, null)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                val newUrl = editUrl.text?.toString()?.trim().orEmpty()
+                val oldUrl = OtaPrefs.customManifestBaseUrl(this)
+                if (newUrl != oldUrl) {
+                    OtaPrefs.setCustomManifestBaseUrl(this, newUrl)
+                    manifestLoaded = false
+                    allManifestEntries = emptyList()
+                }
+                OtaPrefs.setWifiOnly(this, switchWifi.isChecked)
+                OtaPrefs.setDeleteAfterFlash(this, switchDelete.isChecked)
+                val interval = when (radioGroup.checkedRadioButtonId) {
+                    R.id.radioIntervalDaily -> UpdateCheckJobService.INTERVAL_DAILY
+                    R.id.radioIntervalWeekly -> UpdateCheckJobService.INTERVAL_WEEKLY
+                    else -> UpdateCheckJobService.INTERVAL_OFF
+                }
+                OtaPrefs.setCheckInterval(this, interval)
+            }
+            .show()
     }
 
     private fun showLastFlashLog() {
@@ -335,7 +503,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun onPrimaryClick() {
         when (state) {
-            UiState.IDLE, UiState.UP_TO_DATE -> checkForUpdates()
+            UiState.IDLE, UiState.UP_TO_DATE -> checkForUpdates(switchToUpdates = false)
             UiState.ERROR -> {
                 val entry = availableUpdate
                 if (entry != null && partialFile != null) {
@@ -343,7 +511,7 @@ class MainActivity : AppCompatActivity() {
                         OtaDownloadService.startDownloadOrVerify(this, entry)
                     }
                 } else {
-                    checkForUpdates()
+                    checkForUpdates(switchToUpdates = false)
                 }
             }
             UiState.AVAILABLE -> availableUpdate?.let { entry ->
@@ -488,10 +656,43 @@ class MainActivity : AppCompatActivity() {
         showInstallConfirmDialog(file)
     }
 
+    private fun readBatteryStatus(): Pair<Int, Boolean> {
+        val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+        return pct to charging
+    }
+
     private fun showInstallConfirmDialog(file: File) {
+        val (batteryPct, charging) = readBatteryStatus()
+        val freeSpace = OtaPaths.resolveStagingDir(this).usableSpace
+        val deleteAfter = OtaPrefs.deleteAfterFlash(this)
+        val message = buildString {
+            appendLine("Your device will restart into recovery (TWRP) to install:")
+            appendLine()
+            appendLine(file.name)
+            appendLine()
+            if (batteryPct >= 0) {
+                appendLine("Battery: $batteryPct%${if (charging) " (charging)" else ""}")
+            }
+            appendLine("Free space: ${OtaPaths.formatBytes(freeSpace)}")
+            appendLine(
+                if (deleteAfter) "After flash: ZIP will be deleted automatically"
+                else "After flash: ZIP will be kept in ${file.parentFile?.path}"
+            )
+            if (batteryPct in 0..29 && !charging) {
+                appendLine()
+                append("⚠ Battery is low (< 30%) and unplugged. Connect a charger before continuing.")
+            }
+        }.trim()
+
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.confirm_install_title)
-            .setMessage("Your device will restart into recovery (TWRP) to install:\n\n${file.name}\n\nMake sure your battery is charged.")
+            .setMessage(message)
             .setNegativeButton(R.string.btn_cancel, null)
             .setPositiveButton(R.string.confirm_install_positive) { _, _ ->
                 OtaDownloadService.installPackage(this, file)
@@ -499,8 +700,8 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun confirmRemove() {
-        val file = verifiedPackage ?: existingUnverifiedFile ?: partialFile ?: OtaController.snapshot.packageFile
+    private fun confirmRemove(explicitFile: File? = null) {
+        val file = explicitFile ?: verifiedPackage ?: existingUnverifiedFile ?: partialFile ?: OtaController.snapshot.packageFile
         val label = file?.name ?: "downloaded update"
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.confirm_remove_title)
@@ -512,13 +713,17 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun checkForUpdates() {
+    private fun checkForUpdates(switchToUpdates: Boolean) {
         if (OtaController.snapshot.isBusy) return
+        if (switchToUpdates && activeTab != Tab.UPDATES) {
+            bottomNav.selectedItemId = R.id.nav_updates
+            switchTab(Tab.UPDATES)
+        }
         availableCandidates = null
         availableUpdate = null
         existingUnverifiedFile = null
         verifiedPackage = null
-        val baseUrl = getString(R.string.manifest_base_url).trimEnd('/')
+        val baseUrl = OtaPrefs.effectiveManifestBaseUrl(this)
         val url = "$baseUrl/${deviceInfo.variant}.json"
         renderState(UiState.CHECKING, getString(R.string.status_checking), url, progress = -1)
 
@@ -535,7 +740,11 @@ class MainActivity : AppCompatActivity() {
                     OtaPrefs.recordCurrentChangelog(this, currentEntry.changelog)
                 }
                 runOnUiThread {
+                    allManifestEntries = entries
+                    manifestLoaded = true
                     refreshHistoryCard()
+                    if (activeTab == Tab.FULL_BUILDS) renderFullBuildsTab()
+                    if (activeTab == Tab.HISTORY) renderHistoryTab()
                     if (!candidates.hasAny) {
                         val notes = currentEntry?.changelog?.takeIf { it.isNotBlank() }
                             ?: cachedHistory?.lastChangelog.orEmpty()
@@ -571,6 +780,183 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
             }
+        }
+    }
+
+    private fun fetchManifestForLists(force: Boolean) {
+        if (manifestLoading || (manifestLoaded && !force)) {
+            if (activeTab == Tab.FULL_BUILDS) renderFullBuildsTab()
+            if (activeTab == Tab.HISTORY) renderHistoryTab()
+            return
+        }
+        manifestLoading = true
+        fullBuildsProgress.visibility = View.VISIBLE
+        historyProgress.visibility = View.VISIBLE
+        fullBuildsEmpty.visibility = View.GONE
+        historyEmpty.visibility = View.GONE
+
+        val baseUrl = OtaPrefs.effectiveManifestBaseUrl(this)
+        val url = "$baseUrl/${deviceInfo.variant}.json"
+        checkExecutor.execute {
+            try {
+                val body = httpGetString(url)
+                val entries = UpdateManifest.parse(body)
+                OtaPrefs.recordChecked(this)
+                runOnUiThread {
+                    allManifestEntries = entries
+                    manifestLoaded = true
+                    manifestLoading = false
+                    fullBuildsProgress.visibility = View.GONE
+                    historyProgress.visibility = View.GONE
+                    refreshHistoryCard()
+                    renderFullBuildsTab()
+                    renderHistoryTab()
+                }
+            } catch (t: Throwable) {
+                runOnUiThread {
+                    manifestLoading = false
+                    fullBuildsProgress.visibility = View.GONE
+                    historyProgress.visibility = View.GONE
+                    renderFullBuildsTab()
+                    renderHistoryTab()
+                    Snackbar.make(rootContainer, t.message ?: "Failed to load manifest", Snackbar.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun compatibleEntries(): List<UpdateEntry> =
+        allManifestEntries
+            .filter { entry ->
+                (entry.device.isBlank() || entry.device == deviceInfo.device) &&
+                    (entry.variant.isBlank() || entry.variant.equals(deviceInfo.variant, ignoreCase = true))
+            }
+            .sortedByDescending { it.datetime }
+
+    private fun renderFullBuildsTab() {
+        fullBuildsList.removeAllViews()
+        val fullBuilds = compatibleEntries().filter { !it.incremental }
+        if (fullBuilds.isEmpty()) {
+            fullBuildsEmpty.visibility = View.VISIBLE
+            return
+        }
+        fullBuildsEmpty.visibility = View.GONE
+        val inflater = LayoutInflater.from(this)
+        val snap = OtaController.snapshot
+
+        for (entry in fullBuilds) {
+            val card = inflater.inflate(R.layout.item_full_build, fullBuildsList, false)
+            val tvVersion = card.findViewById<TextView>(R.id.itemVersion)
+            val tvBadge = card.findViewById<TextView>(R.id.itemBadge)
+            val tvMeta = card.findViewById<TextView>(R.id.itemMeta)
+            val tvChangelog = card.findViewById<TextView>(R.id.itemChangelog)
+            val tvFilename = card.findViewById<TextView>(R.id.itemFilename)
+            val btnAction = card.findViewById<MaterialButton>(R.id.itemActionBtn)
+            val btnDel = card.findViewById<ImageButton>(R.id.itemRemoveBtn)
+
+            tvVersion.text = entry.version.ifBlank { entry.filename }
+            val isInstalled = deviceInfo.timestamp > 0L && entry.datetime == deviceInfo.timestamp
+            if (isInstalled) {
+                tvBadge.text = getString(R.string.badge_installed)
+                tvBadge.setTextColor(ContextCompat.getColor(this, R.color.oneui_green))
+            } else {
+                tvBadge.text = getString(R.string.update_type_full)
+                tvBadge.setTextColor(ContextCompat.getColor(this, R.color.oneui_accent))
+            }
+
+            val metaParts = mutableListOf<String>()
+            if (entry.datetime > 0L) metaParts.add(dateTimeFormat.format(Date(entry.datetime * 1000L)))
+            if (entry.patch.isNotBlank()) metaParts.add("Patch ${entry.patch}")
+            if (entry.size > 0L) metaParts.add(OtaPaths.formatBytes(entry.size))
+            tvMeta.text = metaParts.joinToString(" • ")
+
+            val formattedLog = formatChangelog(entry.changelog)
+            if (formattedLog.isNotBlank()) {
+                tvChangelog.text = formattedLog
+                tvChangelog.visibility = View.VISIBLE
+            }
+            tvFilename.text = entry.filename
+
+            val existing = OtaPaths.findExistingZip(this, entry)
+            val existingPart = if (existing == null) {
+                OtaPaths.findExistingPart(this, entry)?.takeIf {
+                    OtaPrefs.matchesPartMeta(this, it, entry.urls.first(), entry.size)
+                }
+            } else {
+                null
+            }
+            val isVerified = snap.phase == OtaPhase.READY &&
+                snap.packageFile != null &&
+                existing != null &&
+                snap.packageFile.absolutePath == existing.absolutePath
+
+            btnAction.isEnabled = !snap.isBusy
+            when {
+                isVerified -> btnAction.text = getString(R.string.btn_install)
+                existing != null -> btnAction.text = getString(R.string.btn_verify_install)
+                existingPart != null -> btnAction.text = getString(R.string.btn_resume)
+                else -> btnAction.text = getString(R.string.btn_download)
+            }
+            btnAction.setOnClickListener {
+                if (isVerified && existing != null) {
+                    showInstallConfirmDialog(existing)
+                } else {
+                    ensureNotificationPermission {
+                        OtaDownloadService.startDownloadOrVerify(this, entry)
+                        bottomNav.selectedItemId = R.id.nav_updates
+                        switchTab(Tab.UPDATES)
+                    }
+                }
+            }
+
+            val removable = existing ?: existingPart
+            if (removable != null && !snap.isBusy) {
+                btnDel.visibility = View.VISIBLE
+                btnDel.setOnClickListener { confirmRemove(removable) }
+            }
+
+            fullBuildsList.addView(card)
+        }
+    }
+
+    private fun renderHistoryTab() {
+        historyList.removeAllViews()
+        val entries = compatibleEntries()
+        if (entries.isEmpty()) {
+            historyEmpty.visibility = View.VISIBLE
+            return
+        }
+        historyEmpty.visibility = View.GONE
+        val inflater = LayoutInflater.from(this)
+
+        for (entry in entries) {
+            val card = inflater.inflate(R.layout.item_changelog_entry, historyList, false)
+            val tvVersion = card.findViewById<TextView>(R.id.historyVersion)
+            val tvCurrent = card.findViewById<TextView>(R.id.historyCurrentBadge)
+            val tvType = card.findViewById<TextView>(R.id.historyTypeBadge)
+            val tvMeta = card.findViewById<TextView>(R.id.historyMeta)
+            val tvChangelog = card.findViewById<TextView>(R.id.historyChangelog)
+            val tvFilename = card.findViewById<TextView>(R.id.historyFilename)
+
+            tvVersion.text = entry.version.ifBlank { entry.filename }
+            val isCurrent = deviceInfo.timestamp > 0L && entry.datetime == deviceInfo.timestamp
+            tvCurrent.visibility = if (isCurrent) View.VISIBLE else View.GONE
+            tvType.text = getString(
+                if (entry.incremental) R.string.choice_incremental
+                else R.string.choice_full
+            )
+
+            val metaParts = mutableListOf<String>()
+            if (entry.datetime > 0L) metaParts.add(dateTimeFormat.format(Date(entry.datetime * 1000L)))
+            if (entry.patch.isNotBlank()) metaParts.add("Patch ${entry.patch}")
+            if (entry.size > 0L) metaParts.add(OtaPaths.formatBytes(entry.size))
+            tvMeta.text = metaParts.joinToString(" • ")
+
+            val formattedLog = formatChangelog(entry.changelog)
+            tvChangelog.text = formattedLog.ifBlank { "No changelog notes provided." }
+            tvFilename.text = entry.filename
+
+            historyList.addView(card)
         }
     }
 

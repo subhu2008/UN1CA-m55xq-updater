@@ -34,6 +34,24 @@ object OtaPrefs {
     private const val KEY_PART_PATH = "part_path"
     private const val KEY_PART_URL = "part_url"
     private const val KEY_PART_SIZE = "part_size"
+    private const val KEY_PART_ENTRY_ID = "part_entry_id"
+    private const val KEY_PART_ENTRY_DEVICE = "part_entry_device"
+    private const val KEY_PART_ENTRY_VARIANT = "part_entry_variant"
+    private const val KEY_PART_ENTRY_VERSION = "part_entry_version"
+    private const val KEY_PART_ENTRY_FILENAME = "part_entry_filename"
+    private const val KEY_PART_ENTRY_PATCH = "part_entry_patch"
+    private const val KEY_PART_ENTRY_DATETIME = "part_entry_datetime"
+    private const val KEY_PART_ENTRY_INCREMENTAL = "part_entry_incremental"
+    private const val KEY_PART_ENTRY_SOURCE_TS = "part_entry_source_ts"
+    private const val KEY_PART_ENTRY_SHA256 = "part_entry_sha256"
+    private const val KEY_PART_ENTRY_URLS = "part_entry_urls"
+    private const val KEY_PART_ENTRY_CHANGELOG = "part_entry_changelog"
+
+    private const val KEY_MANIFEST_BASE_URL = "manifest_base_url"
+    private const val KEY_WIFI_ONLY = "wifi_only"
+    private const val KEY_DELETE_AFTER_FLASH = "delete_after_flash"
+    private const val KEY_CHECK_INTERVAL = "check_interval"
+    private const val KEY_LAST_NOTIFIED_ID = "last_notified_id"
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -67,7 +85,7 @@ object OtaPrefs {
             val pendingSize = p.getLong(KEY_PENDING_INSTALL_SIZE, 0L)
             val pendingLog = p.getString(KEY_PENDING_INSTALL_CHANGELOG, "").orEmpty()
             val pendingPath = p.getString(KEY_PENDING_INSTALL_PATH, "").orEmpty()
-            if (pendingPath.isNotBlank()) {
+            if (pendingPath.isNotBlank() && deleteAfterFlash(context)) {
                 // Safety net in case recovery skipped the ORS cleanup line.
                 OtaPaths.deletePackageAndPart(File(pendingPath))
             }
@@ -158,6 +176,101 @@ object OtaPrefs {
             .remove(KEY_PART_PATH)
             .remove(KEY_PART_URL)
             .remove(KEY_PART_SIZE)
+            .remove(KEY_PART_ENTRY_ID)
+            .remove(KEY_PART_ENTRY_DEVICE)
+            .remove(KEY_PART_ENTRY_VARIANT)
+            .remove(KEY_PART_ENTRY_VERSION)
+            .remove(KEY_PART_ENTRY_FILENAME)
+            .remove(KEY_PART_ENTRY_PATCH)
+            .remove(KEY_PART_ENTRY_DATETIME)
+            .remove(KEY_PART_ENTRY_INCREMENTAL)
+            .remove(KEY_PART_ENTRY_SOURCE_TS)
+            .remove(KEY_PART_ENTRY_SHA256)
+            .remove(KEY_PART_ENTRY_URLS)
+            .remove(KEY_PART_ENTRY_CHANGELOG)
             .apply()
+    }
+
+    fun savePartEntry(context: Context, entry: UpdateEntry) {
+        prefs(context).edit()
+            .putString(KEY_PART_ENTRY_ID, entry.id)
+            .putString(KEY_PART_ENTRY_DEVICE, entry.device)
+            .putString(KEY_PART_ENTRY_VARIANT, entry.variant)
+            .putString(KEY_PART_ENTRY_VERSION, entry.version)
+            .putString(KEY_PART_ENTRY_FILENAME, entry.filename)
+            .putString(KEY_PART_ENTRY_PATCH, entry.patch)
+            .putLong(KEY_PART_ENTRY_DATETIME, entry.datetime)
+            .putBoolean(KEY_PART_ENTRY_INCREMENTAL, entry.incremental)
+            .putLong(KEY_PART_ENTRY_SOURCE_TS, entry.sourceTimestamp)
+            .putString(KEY_PART_ENTRY_SHA256, entry.sha256)
+            .putString(KEY_PART_ENTRY_URLS, entry.urls.joinToString("\n"))
+            .putString(KEY_PART_ENTRY_CHANGELOG, entry.changelog)
+            .apply()
+    }
+
+    fun loadPartEntry(context: Context): UpdateEntry? {
+        val p = prefs(context)
+        val filename = p.getString(KEY_PART_ENTRY_FILENAME, "").orEmpty()
+        val urls = p.getString(KEY_PART_ENTRY_URLS, "").orEmpty()
+            .lines()
+            .map { it.trim() }
+            .filter { it.startsWith("https://") }
+        if (filename.isBlank() || urls.isEmpty()) return null
+        return UpdateEntry(
+            id = p.getString(KEY_PART_ENTRY_ID, "").orEmpty(),
+            device = p.getString(KEY_PART_ENTRY_DEVICE, "").orEmpty(),
+            variant = p.getString(KEY_PART_ENTRY_VARIANT, "").orEmpty(),
+            version = p.getString(KEY_PART_ENTRY_VERSION, "").orEmpty(),
+            filename = filename,
+            patch = p.getString(KEY_PART_ENTRY_PATCH, "").orEmpty(),
+            size = p.getLong(KEY_PART_SIZE, 0L),
+            datetime = p.getLong(KEY_PART_ENTRY_DATETIME, 0L),
+            incremental = p.getBoolean(KEY_PART_ENTRY_INCREMENTAL, false),
+            sourceTimestamp = p.getLong(KEY_PART_ENTRY_SOURCE_TS, 0L),
+            sha256 = p.getString(KEY_PART_ENTRY_SHA256, "").orEmpty(),
+            urls = urls,
+            changelog = p.getString(KEY_PART_ENTRY_CHANGELOG, "").orEmpty()
+        )
+    }
+
+    fun customManifestBaseUrl(context: Context): String =
+        prefs(context).getString(KEY_MANIFEST_BASE_URL, "").orEmpty().trim().trimEnd('/')
+
+    fun effectiveManifestBaseUrl(context: Context): String {
+        val custom = customManifestBaseUrl(context)
+        return custom.ifBlank { context.getString(R.string.manifest_base_url).trimEnd('/') }
+    }
+
+    fun setCustomManifestBaseUrl(context: Context, url: String) {
+        prefs(context).edit().putString(KEY_MANIFEST_BASE_URL, url.trim().trimEnd('/')).apply()
+    }
+
+    fun isWifiOnly(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_WIFI_ONLY, false)
+
+    fun setWifiOnly(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_WIFI_ONLY, enabled).apply()
+    }
+
+    fun deleteAfterFlash(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_DELETE_AFTER_FLASH, true)
+
+    fun setDeleteAfterFlash(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DELETE_AFTER_FLASH, enabled).apply()
+    }
+
+    fun checkInterval(context: Context): Int =
+        prefs(context).getInt(KEY_CHECK_INTERVAL, UpdateCheckJobService.INTERVAL_OFF)
+
+    fun setCheckInterval(context: Context, mode: Int) {
+        prefs(context).edit().putInt(KEY_CHECK_INTERVAL, mode).apply()
+        UpdateCheckJobService.schedule(context, mode)
+    }
+
+    fun lastNotifiedId(context: Context): String =
+        prefs(context).getString(KEY_LAST_NOTIFIED_ID, "").orEmpty()
+
+    fun recordNotifiedId(context: Context, id: String) {
+        prefs(context).edit().putString(KEY_LAST_NOTIFIED_ID, id).apply()
     }
 }

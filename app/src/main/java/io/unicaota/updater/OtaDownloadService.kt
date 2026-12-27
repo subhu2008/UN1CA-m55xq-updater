@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.IBinder
 import android.os.PowerManager
@@ -25,6 +27,7 @@ import java.util.concurrent.Executors
 class OtaDownloadService : Service() {
     companion object {
         const val ACTION_DOWNLOAD_OR_VERIFY = "io.unicaota.updater.action.DOWNLOAD_OR_VERIFY"
+        const val ACTION_RESUME = "io.unicaota.updater.action.RESUME"
         const val ACTION_VERIFY_LOCAL = "io.unicaota.updater.action.VERIFY_LOCAL"
         const val ACTION_CANCEL = "io.unicaota.updater.action.CANCEL"
         const val ACTION_REMOVE = "io.unicaota.updater.action.REMOVE"
@@ -37,6 +40,7 @@ class OtaDownloadService : Service() {
         private const val EXTRA_VARIANT = "variant"
         private const val EXTRA_FILENAME = "filename"
         private const val EXTRA_URL = "url"
+        private const val EXTRA_URLS = "urls"
         private const val EXTRA_VERSION = "version"
         private const val EXTRA_PATCH = "patch"
         private const val EXTRA_SIZE = "size"
@@ -62,6 +66,7 @@ class OtaDownloadService : Service() {
                 putExtra(EXTRA_VARIANT, entry.variant)
                 putExtra(EXTRA_FILENAME, entry.filename)
                 putExtra(EXTRA_URL, entry.urls.first())
+                putStringArrayListExtra(EXTRA_URLS, ArrayList(entry.urls))
                 putExtra(EXTRA_VERSION, entry.version)
                 putExtra(EXTRA_PATCH, entry.patch)
                 putExtra(EXTRA_SIZE, entry.size)
@@ -130,7 +135,11 @@ class OtaDownloadService : Service() {
             ACTION_DOWNLOAD_OR_VERIFY -> {
                 if (OtaController.snapshot.isBusy) return START_NOT_STICKY
                 val filename = intent.getStringExtra(EXTRA_FILENAME) ?: return START_NOT_STICKY
-                val url = intent.getStringExtra(EXTRA_URL) ?: return START_NOT_STICKY
+                val urls = intent.getStringArrayListExtra(EXTRA_URLS)
+                    ?.filter { it.startsWith("https://") }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: listOfNotNull(intent.getStringExtra(EXTRA_URL)?.takeIf { it.startsWith("https://") })
+                if (urls.isEmpty()) return START_NOT_STICKY
                 val entry = UpdateEntry(
                     id = intent.getStringExtra(EXTRA_ID).orEmpty(),
                     device = intent.getStringExtra(EXTRA_DEVICE).orEmpty(),
@@ -143,9 +152,29 @@ class OtaDownloadService : Service() {
                     incremental = intent.getBooleanExtra(EXTRA_INCREMENTAL, false),
                     sourceTimestamp = intent.getLongExtra(EXTRA_SOURCE_TIMESTAMP, 0L),
                     sha256 = intent.getStringExtra(EXTRA_SHA256).orEmpty(),
-                    urls = listOf(url),
+                    urls = urls,
                     changelog = intent.getStringExtra(EXTRA_CHANGELOG).orEmpty()
                 )
+                activeEntry = entry
+                OtaController.cancelFlag.set(false)
+                notifManager.cancel(NOTIF_STATUS_ID)
+                promoteToForeground(
+                    title = getString(R.string.status_downloading),
+                    detail = entry.filename,
+                    progress = 0,
+                    indeterminate = true,
+                    cancellable = true
+                )
+                executor.execute { handleDownloadOrVerify(entry) }
+            }
+
+            ACTION_RESUME -> {
+                if (OtaController.snapshot.isBusy) return START_NOT_STICKY
+                val entry = activeEntry ?: OtaController.snapshot.entry ?: OtaPrefs.loadPartEntry(this)
+                    ?: run {
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                 activeEntry = entry
                 OtaController.cancelFlag.set(false)
                 notifManager.cancel(NOTIF_STATUS_ID)
@@ -316,8 +345,13 @@ class OtaDownloadService : Service() {
                     cancellable = true
                 )
 
+                if (OtaPrefs.isWifiOnly(this) && !isOnWifi()) {
+                    throw IllegalStateException(getString(R.string.error_wifi_required))
+                }
+
+                OtaPrefs.savePartEntry(this, entry)
                 OtaPrefs.recordPartMeta(this, partFile, url, entry.size)
-                downloadFile(url, partFile, resumeFrom, entry.size, entry.filename, chip, entry, retried = false)
+                downloadWithMirrors(entry.urls, partFile, resumeFrom, entry.size, entry.filename, chip, entry)
                 if (OtaController.cancelFlag.get()) {
                     finishCancelled(entry, chip, partFile)
                     return
@@ -577,7 +611,9 @@ class OtaDownloadService : Service() {
             // Cleanup and log capture run only if `install` succeeds (a non-zero install halts ORS).
             val script = buildString {
                 append("install ").append(file.absolutePath).append('\n')
-                append("cmd rm -f ").append(file.absolutePath).append('\n')
+                if (OtaPrefs.deleteAfterFlash(this@OtaDownloadService)) {
+                    append("cmd rm -f ").append(file.absolutePath).append('\n')
+                }
                 append("cmd cp /tmp/recovery.log ").append(OtaPaths.LAST_FLASH_LOG.absolutePath).append('\n')
                 append("cmd chmod 644 ").append(OtaPaths.LAST_FLASH_LOG.absolutePath).append('\n')
             }
@@ -607,6 +643,49 @@ class OtaDownloadService : Service() {
         }
     }
 
+    private fun isOnWifi(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    private fun downloadWithMirrors(
+        urls: List<String>,
+        dest: File,
+        initialOffset: Long,
+        expectedSize: Long,
+        filename: String,
+        chip: String?,
+        entry: UpdateEntry
+    ) {
+        var lastError: Throwable? = null
+        val primaryUrl = urls.first()
+        for (mirrorUrl in urls) {
+            for (attempt in 1..3) {
+                if (OtaController.cancelFlag.get()) return
+                val offset = if (dest.isFile) dest.length() else initialOffset
+                try {
+                    OtaPrefs.recordPartMeta(this, dest, primaryUrl, expectedSize)
+                    downloadFile(mirrorUrl, dest, offset, expectedSize, filename, chip, entry, retried = false)
+                    return
+                } catch (t: Throwable) {
+                    if (OtaController.cancelFlag.get()) return
+                    lastError = t
+                    if (attempt < 3) {
+                        val backoffMs = 1000L * (1L shl (attempt - 1))
+                        try {
+                            Thread.sleep(backoffMs)
+                        } catch (_: InterruptedException) {
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("All download mirrors failed")
+    }
+
     private fun downloadFile(
         url: String,
         dest: File,
@@ -630,7 +709,7 @@ class OtaDownloadService : Service() {
             if (code == 416 && resumeFrom > 0L && !retried) {
                 conn.disconnect()
                 dest.delete()
-                OtaPrefs.recordPartMeta(this, dest, url, expectedSize)
+                OtaPrefs.recordPartMeta(this, dest, entry.urls.first(), expectedSize)
                 downloadFile(url, dest, 0L, expectedSize, filename, chip, entry, retried = true)
                 return
             }
@@ -647,7 +726,7 @@ class OtaDownloadService : Service() {
                 else -> expectedSize
             }
             if (total > 0L) {
-                OtaPrefs.recordPartMeta(this, dest, url, total)
+                OtaPrefs.recordPartMeta(this, dest, entry.urls.first(), total)
             }
 
             var downloaded = startOffset
@@ -818,7 +897,46 @@ class OtaDownloadService : Service() {
             )
         )
         stopForeground(STOP_FOREGROUND_REMOVE)
+        if (bytes > 0L && partFile != null && partFile.isFile) {
+            postPausedNotification(entry, partFile, pct)
+        }
         stopSelf()
+    }
+
+    private fun postPausedNotification(entry: UpdateEntry?, partFile: File, pct: Int) {
+        val total = entry?.size ?: 0L
+        val detail = if (pct in 0..100 && total > 0L) {
+            "$pct% • ${OtaPaths.formatBytes(partFile.length())} / ${OtaPaths.formatBytes(total)}"
+        } else {
+            "${OtaPaths.formatBytes(partFile.length())} downloaded"
+        }
+        val resumeIntent = PendingIntent.getService(
+            this,
+            302,
+            Intent(this, OtaDownloadService::class.java).setAction(ACTION_RESUME),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val removeIntent = PendingIntent.getService(
+            this,
+            301,
+            Intent(this, OtaDownloadService::class.java).apply {
+                action = ACTION_REMOVE
+                putExtra(EXTRA_PACKAGE_PATH, partFile.absolutePath)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(this, CHANNEL_READY)
+            .setSmallIcon(R.drawable.ic_status_update)
+            .setContentTitle(getString(R.string.status_paused))
+            .setContentText(detail)
+            .setProgress(100, pct.coerceAtLeast(0), pct < 0)
+            .setAutoCancel(false)
+            .setOngoing(false)
+            .setContentIntent(openAppIntent())
+            .addAction(0, getString(R.string.btn_resume), resumeIntent)
+            .addAction(0, getString(R.string.btn_remove), removeIntent)
+            .build()
+        notifManager.notify(NOTIF_STATUS_ID, notif)
     }
 
     private fun finishError(
@@ -910,7 +1028,7 @@ class OtaDownloadService : Service() {
                 Intent(this, OtaDownloadService::class.java).setAction(ACTION_CANCEL),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            builder.addAction(0, getString(R.string.btn_cancel), cancelIntent)
+            builder.addAction(0, getString(R.string.btn_pause), cancelIntent)
         }
         return builder.build()
     }
