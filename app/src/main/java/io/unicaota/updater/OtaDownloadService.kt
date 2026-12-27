@@ -24,6 +24,7 @@ import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 
 class OtaDownloadService : Service() {
     companion object {
@@ -127,6 +128,26 @@ class OtaDownloadService : Service() {
     @Volatile
     private var activeEntry: UpdateEntry? = null
 
+    @Volatile
+    private var activeConnection: HttpURLConnection? = null
+
+    @Volatile
+    private var activeTask: Future<*>? = null
+
+    private fun abortActiveTransfer() {
+        activeTask?.cancel(true)
+        val conn = activeConnection
+        activeConnection = null
+        if (conn != null) {
+            Thread {
+                try {
+                    conn.disconnect()
+                } catch (_: Throwable) {
+                }
+            }.start()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         notifManager = getSystemService(NotificationManager::class.java)
@@ -172,7 +193,7 @@ class OtaDownloadService : Service() {
                     indeterminate = true,
                     cancellable = true
                 )
-                executor.execute { handleDownloadOrVerify(entry) }
+                activeTask = executor.submit { handleDownloadOrVerify(entry) }
             }
 
             ACTION_RESUME -> {
@@ -192,7 +213,7 @@ class OtaDownloadService : Service() {
                     indeterminate = true,
                     cancellable = true
                 )
-                executor.execute { handleDownloadOrVerify(entry) }
+                activeTask = executor.submit { handleDownloadOrVerify(entry) }
             }
 
             ACTION_VERIFY_LOCAL -> {
@@ -210,15 +231,28 @@ class OtaDownloadService : Service() {
                     indeterminate = true,
                     cancellable = true
                 )
-                executor.execute { handleVerifyLocal(Uri.parse(uriStr), displayName, size) }
+                activeTask = executor.submit { handleVerifyLocal(Uri.parse(uriStr), displayName, size) }
             }
 
             ACTION_CANCEL -> {
                 OtaController.cancelFlag.set(true)
+                val snap = OtaController.snapshot
+                if (snap.isBusy) {
+                    OtaController.update(snap.copy(title = "Pausing…"))
+                    updateProgressNotification(
+                        title = "Pausing…",
+                        detail = snap.detail ?: snap.entry?.filename.orEmpty(),
+                        progress = snap.progress.coerceAtLeast(0),
+                        indeterminate = snap.progress < 0,
+                        cancellable = false
+                    )
+                }
+                abortActiveTransfer()
             }
 
             ACTION_REMOVE -> {
                 OtaController.cancelFlag.set(true)
+                abortActiveTransfer()
                 val explicitPath = intent.getStringExtra(EXTRA_PACKAGE_PATH)
                 val target = explicitPath?.let { File(it) } ?: OtaController.snapshot.packageFile
                 notifManager.cancel(NOTIF_STATUS_ID)
@@ -822,9 +856,13 @@ class OtaDownloadService : Service() {
                 setRequestProperty("Range", "bytes=$inPartOffset-")
             }
         }
+        activeConnection = conn
         try {
+            if (OtaController.cancelFlag.get()) return 0L
             val code = conn.responseCode
+            if (OtaController.cancelFlag.get()) return 0L
             if (code == 416 && inPartOffset > 0L && !retried) {
+                if (activeConnection === conn) activeConnection = null
                 conn.disconnect()
                 truncateFileTo(dest, partStart)
                 return downloadSingleSplitPart(
@@ -850,7 +888,7 @@ class OtaDownloadService : Service() {
                     while (input.read(buf).also { read = it } != -1) {
                         if (OtaController.cancelFlag.get()) {
                             output.flush()
-                            output.fd.sync()
+                            runCatching { conn.disconnect() }
                             return partBytes
                         }
                         output.write(buf, 0, read)
@@ -862,12 +900,14 @@ class OtaDownloadService : Service() {
                     output.fd.sync()
                 }
             }
+            if (OtaController.cancelFlag.get()) return partBytes
             if (expectedPartSize > 0L && partBytes != expectedPartSize) {
                 throw IllegalStateException("Part $partIndex/$totalParts truncated ($partBytes/$expectedPartSize bytes)")
             }
             return partBytes
         } finally {
-            conn.disconnect()
+            if (activeConnection === conn) activeConnection = null
+            runCatching { conn.disconnect() }
         }
     }
 
@@ -925,12 +965,16 @@ class OtaDownloadService : Service() {
                 setRequestProperty("Range", "bytes=$resumeFrom-")
             }
         }
+        activeConnection = conn
         try {
+            if (OtaController.cancelFlag.get()) return
             val code = conn.responseCode
+            if (OtaController.cancelFlag.get()) return
             if (code == 416 && resumeFrom > 0L && !retried) {
+                if (activeConnection === conn) activeConnection = null
                 conn.disconnect()
                 dest.delete()
-                OtaPrefs.recordPartMeta(this, dest, entry.urls.first(), expectedSize)
+                OtaPrefs.recordPartMeta(this, dest, entry.primaryKeyUrl, expectedSize)
                 downloadFile(url, dest, 0L, expectedSize, filename, chip, entry, retried = true)
                 return
             }
@@ -947,7 +991,7 @@ class OtaDownloadService : Service() {
                 else -> expectedSize
             }
             if (total > 0L) {
-                OtaPrefs.recordPartMeta(this, dest, entry.urls.first(), total)
+                OtaPrefs.recordPartMeta(this, dest, entry.primaryKeyUrl, total)
             }
 
             var downloaded = startOffset
@@ -964,7 +1008,7 @@ class OtaDownloadService : Service() {
                     while (input.read(buf).also { read = it } != -1) {
                         if (OtaController.cancelFlag.get()) {
                             output.flush()
-                            output.fd.sync()
+                            runCatching { conn.disconnect() }
                             return
                         }
                         output.write(buf, 0, read)
@@ -1020,7 +1064,8 @@ class OtaDownloadService : Service() {
                 }
             }
         } finally {
-            conn.disconnect()
+            if (activeConnection === conn) activeConnection = null
+            runCatching { conn.disconnect() }
         }
     }
 
