@@ -150,10 +150,15 @@ class MainActivity : AppCompatActivity() {
             next?.invoke()
         }
 
+    private var lastFullBuildsRenderKey: String? = null
     private val otaListener: (OtaSnapshot) -> Unit = { snap ->
         applySnapshot(snap)
         if (activeTab == Tab.FULL_BUILDS && manifestLoaded) {
-            renderFullBuildsTab()
+            val renderKey = "${snap.phase}:${snap.isBusy}:${snap.packageFile?.absolutePath.orEmpty()}"
+            if (renderKey != lastFullBuildsRenderKey) {
+                lastFullBuildsRenderKey = renderKey
+                renderFullBuildsTab()
+            }
         }
     }
 

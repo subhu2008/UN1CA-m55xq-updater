@@ -1104,6 +1104,7 @@ class OtaDownloadService : Service() {
         isLocal: Boolean
     ) {
         var lastPct = -1
+        var lastNotifMs = 0L
         RecoverySystem.verifyPackage(
             file,
             { progress ->
@@ -1125,7 +1126,9 @@ class OtaDownloadService : Service() {
                             isLocal = isLocal
                         )
                     )
-                    if (progress % 5 == 0 || progress == 100) {
+                    val now = System.currentTimeMillis()
+                    if (progress == 100 || now - lastNotifMs >= 500L) {
+                        lastNotifMs = now
                         updateProgressNotification(
                             title = getString(R.string.status_verifying),
                             detail = "$progress% • ${file.name}",
