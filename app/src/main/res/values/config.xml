@@ -2,4 +2,6 @@
 <resources>
     <!-- Base URL where {variant}.json manifests live (m55.json / f55.json / m55s.json). -->
     <string name="manifest_base_url" translatable="false">https://raw.githubusercontent.com/subhu2008/UN1CA-m55xq/ota</string>
+    <!-- JSON manifest for UnicaOTA app self-updates. -->
+    <string name="app_update_manifest_url" translatable="false">https://github.com/subhu2008/UN1CA-m55xq-updater/releases/latest/download/updater.json</string>
 </resources>

@@ -87,4 +87,13 @@
     <string name="notif_denied_hint">Notifications are disabled — downloads still work in the background.</string>
     <string name="channel_available_name">New update alerts</string>
     <string name="notif_available_title">UN1CA update available</string>
+    <string name="settings_check_app_update">Check for updater app updates</string>
+    <string name="app_update_available_title">UnicaOTA update available</string>
+    <string name="app_update_btn_update">Update app</string>
+    <string name="app_update_btn_later">Later</string>
+    <string name="app_update_up_to_date">UnicaOTA is up to date.</string>
+    <string name="app_update_checking">Checking for updater updates…</string>
+    <string name="app_update_downloading">Downloading UnicaOTA %1$s…</string>
+    <string name="app_update_failed">Updater update failed: %1$s</string>
+    <string name="app_update_allow_install">Allow UnicaOTA to install unknown apps, then tap Update again.</string>
 </resources>

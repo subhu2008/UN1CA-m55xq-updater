@@ -36,10 +36,72 @@ jobs:
       - name: Build APKs
         run: gradle --no-daemon assembleRelease assembleDebug
 
-      - name: Rename unsigned release APK
+      - name: Sign release APK and build updater.json
+        id: sign
+        env:
+          UNICAOTA_KEY_PK8: ${{ secrets.UNICAOTA_KEY_PK8 }}
+          UNICAOTA_KEY_PEM: ${{ secrets.UNICAOTA_KEY_PEM }}
         run: |
+          set -euo pipefail
+          VERSION_CODE="$(sed -nE 's/.*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -n1)"
+          VERSION_NAME="$(sed -nE 's/.*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n1)"
           cp app/build/outputs/apk/release/app-release-unsigned.apk UnicaOTA-unsigned.apk
           cp app/build/outputs/apk/debug/app-debug.apk UnicaOTA-debug.apk
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$UNICAOTA_KEY_PK8" ] && [ -n "$UNICAOTA_KEY_PEM" ]; then
+            KEY_DIR="$(mktemp -d)"
+            trap 'rm -rf "$KEY_DIR"' EXIT
+            printf '%s' "$UNICAOTA_KEY_PK8" | base64 --decode > "${KEY_DIR}/unicaota.pk8"
+            printf '%s' "$UNICAOTA_KEY_PEM" | base64 --decode > "${KEY_DIR}/unicaota.x509.pem"
+
+            BUILD_TOOLS="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools/35.0.0"
+            "${BUILD_TOOLS}/zipalign" -p -f 4 UnicaOTA-unsigned.apk UnicaOTA-aligned.apk
+            APK_NAME="UnicaOTA-${VERSION_NAME}.apk"
+            "${BUILD_TOOLS}/apksigner" sign \
+              --key "${KEY_DIR}/unicaota.pk8" \
+              --cert "${KEY_DIR}/unicaota.x509.pem" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "${APK_NAME}" \
+              UnicaOTA-aligned.apk
+            "${BUILD_TOOLS}/apksigner" verify --print-certs "${APK_NAME}"
+            rm -f UnicaOTA-aligned.apk
+
+            APK_SHA256="$(sha256sum "${APK_NAME}" | awk '{print $1}')"
+            APK_SIZE="$(stat -c%s "${APK_NAME}")"
+            APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION_NAME}/${APK_NAME}"
+            CHANGELOG="$(git log -1 --pretty=%s)"
+
+            VERSION_CODE="$VERSION_CODE" \
+            VERSION_NAME="$VERSION_NAME" \
+            APK_URL="$APK_URL" \
+            APK_SHA256="$APK_SHA256" \
+            APK_SIZE="$APK_SIZE" \
+            CHANGELOG="$CHANGELOG" \
+            python3 -c '
+          import json, os
+          data = {
+              "versionCode": int(os.environ["VERSION_CODE"]),
+              "versionName": os.environ["VERSION_NAME"],
+              "url": os.environ["APK_URL"],
+              "sha256": os.environ["APK_SHA256"],
+              "size": int(os.environ["APK_SIZE"]),
+              "changelog": os.environ["CHANGELOG"],
+          }
+          with open("updater.json", "w") as f:
+              json.dump(data, f, indent=2)
+              f.write("\n")
+          '
+            cat updater.json
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "UNICAOTA_KEY_* secrets not set; skipping release signing."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -48,3 +110,20 @@ jobs:
           path: |
             UnicaOTA-unsigned.apk
             UnicaOTA-debug.apk
+            UnicaOTA-*.apk
+            updater.json
+          if-no-files-found: warn
+
+      - name: Publish GitHub Release
+        if: steps.sign.outputs.signed == 'true' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.sign.outputs.version_name }}
+          name: UnicaOTA ${{ steps.sign.outputs.version_name }}
+          make_latest: "true"
+          generate_release_notes: true
+          files: |
+            ${{ steps.sign.outputs.apk_name }}
+            updater.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

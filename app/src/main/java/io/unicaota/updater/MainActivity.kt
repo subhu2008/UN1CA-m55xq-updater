@@ -127,6 +127,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingConfirmInstall = false
     private var pendingAfterNotifPerm: (() -> Unit)? = null
     private var cachedHistory: OtaHistory? = null
+    private var appUpdatePromptedCode: Long = 0L
 
     private val pickLocalZip =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -416,6 +417,7 @@ class MainActivity : AppCompatActivity() {
         val switchWifi = view.findViewById<MaterialSwitch>(R.id.switchWifiOnly)
         val switchDelete = view.findViewById<MaterialSwitch>(R.id.switchDeleteAfterFlash)
         val radioGroup = view.findViewById<RadioGroup>(R.id.radioCheckInterval)
+        val btnCheckAppUpdate = view.findViewById<MaterialButton>(R.id.btnCheckAppUpdate)
         val aboutText = view.findViewById<TextView>(R.id.settingsAboutText)
 
         editUrl.setText(OtaPrefs.customManifestBaseUrl(this))
@@ -434,12 +436,12 @@ class MainActivity : AppCompatActivity() {
             null
         }
         aboutText.text = buildString {
-            appendLine("UN1CA Updates ${pkgInfo?.versionName ?: "1.9.1"} ($packageName)")
+            appendLine("UN1CA Updates ${pkgInfo?.versionName ?: ""} ($packageName)")
             appendLine("Variant: ${deviceInfo.variant.uppercase(Locale.US)} • ${deviceInfo.device}")
             append("Staging: ${staging.absolutePath} (${OtaPaths.formatBytes(staging.usableSpace)} free)")
         }
 
-        MaterialAlertDialogBuilder(this)
+        val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(R.string.settings_title)
             .setView(view)
             .setNegativeButton(R.string.btn_cancel, null)
@@ -460,7 +462,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 OtaPrefs.setCheckInterval(this, interval)
             }
-            .show()
+            .create()
+        btnCheckAppUpdate.setOnClickListener {
+            dialog.dismiss()
+            checkForAppUpdate(silent = false)
+        }
+        dialog.show()
     }
 
     private fun showLastFlashLog() {
@@ -732,6 +739,7 @@ class MainActivity : AppCompatActivity() {
         val url = "$baseUrl/${deviceInfo.variant}.json"
         renderState(UiState.CHECKING, getString(R.string.status_checking), url, progress = -1)
 
+        checkForAppUpdate(silent = true)
         checkExecutor.execute {
             try {
                 val body = httpGetString(url)
@@ -788,6 +796,101 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun checkForAppUpdate(silent: Boolean) {
+        val url = getString(R.string.app_update_manifest_url).trim()
+        if (!url.startsWith("https://")) return
+        if (!silent) {
+            Snackbar.make(rootContainer, R.string.app_update_checking, Snackbar.LENGTH_SHORT).show()
+        }
+        Thread {
+            try {
+                val info = SelfUpdater.fetchLatest(url)
+                val newer = SelfUpdater.isNewer(this, info)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (newer) {
+                        if (silent && appUpdatePromptedCode == info.versionCode) return@runOnUiThread
+                        appUpdatePromptedCode = info.versionCode
+                        showAppUpdateDialog(info)
+                    } else if (!silent) {
+                        Snackbar.make(rootContainer, R.string.app_update_up_to_date, Snackbar.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!silent) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        val msg = getString(R.string.app_update_failed, t.message ?: t.javaClass.simpleName)
+                        Snackbar.make(rootContainer, msg, Snackbar.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun showAppUpdateDialog(info: AppUpdateInfo) {
+        val msg = buildString {
+            append("UnicaOTA ${info.versionName}")
+            if (info.size > 0L) append(" • ${OtaPaths.formatBytes(info.size)}")
+            if (info.changelog.isNotBlank()) {
+                append("\n\n")
+                append(info.changelog)
+            }
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.app_update_available_title)
+            .setMessage(msg)
+            .setNegativeButton(R.string.app_update_btn_later, null)
+            .setPositiveButton(R.string.app_update_btn_update) { _, _ ->
+                if (!SelfUpdater.canRequestInstall(this)) {
+                    Snackbar.make(rootContainer, R.string.app_update_allow_install, Snackbar.LENGTH_LONG).show()
+                    startActivity(SelfUpdater.buildInstallPermissionIntent(this))
+                } else {
+                    downloadAndInstallAppUpdate(info)
+                }
+            }
+            .show()
+    }
+
+    private fun downloadAndInstallAppUpdate(info: AppUpdateInfo) {
+        val bar = LinearProgressIndicator(this).apply {
+            isIndeterminate = true
+            setPadding(48, 32, 48, 16)
+        }
+        val dlg = MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.app_update_downloading, info.versionName))
+            .setView(bar)
+            .setCancelable(false)
+            .show()
+        Thread {
+            try {
+                val apk = SelfUpdater.downloadAndVerify(this, info) { done, total ->
+                    if (total > 0L) {
+                        val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
+                        runOnUiThread {
+                            bar.isIndeterminate = false
+                            bar.setProgressCompat(pct, true)
+                        }
+                    }
+                }
+                runOnUiThread {
+                    dlg.dismiss()
+                    if (!isFinishing && !isDestroyed) {
+                        startActivity(SelfUpdater.buildInstallIntent(this, apk))
+                    }
+                }
+            } catch (t: Throwable) {
+                runOnUiThread {
+                    dlg.dismiss()
+                    if (!isFinishing && !isDestroyed) {
+                        val msg = getString(R.string.app_update_failed, t.message ?: t.javaClass.simpleName)
+                        Snackbar.make(rootContainer, msg, Snackbar.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }.start()
+    }
+
     private fun fetchManifestForLists(force: Boolean) {
         if (manifestLoading || (manifestLoaded && !force)) {
             if (activeTab == Tab.FULL_BUILDS) renderFullBuildsTab()
@@ -802,6 +905,7 @@ class MainActivity : AppCompatActivity() {
 
         val baseUrl = OtaPrefs.effectiveManifestBaseUrl(this)
         val url = "$baseUrl/${deviceInfo.variant}.json"
+        checkForAppUpdate(silent = true)
         checkExecutor.execute {
             try {
                 val body = httpGetString(url)

@@ -98,10 +98,20 @@
             android:layout_marginBottom="10dp"
             android:background="@color/oneui_divider" />
 
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnCheckAppUpdate"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/settings_check_app_update"
+            android:textAllCaps="false" />
+
         <TextView
             android:id="@+id/settingsAboutText"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
             android:lineSpacingExtra="2dp"
             android:textColor="@color/oneui_text_secondary"
             android:textSize="12sp" />
